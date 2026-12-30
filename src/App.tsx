@@ -1,13 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Info, AlertCircle, X } from 'lucide-react';
+import { CheckCircle2, Info, AlertCircle, WifiOff, X } from 'lucide-react';
 import { Header } from './components/Header';
 import { ConnectionPanel } from './components/ConnectionPanel';
+import { LanDiscoveryCard } from './components/LanDiscoveryCard';
 import { DropzonePanel } from './components/DropzonePanel';
 import { TransferList } from './components/TransferList';
+import { QrScannerModal } from './components/QrScannerModal';
 import { usePeerTransfer } from './hooks/usePeerTransfer';
 import { useAuthHistory } from './hooks/useAuthHistory';
+import { useLanDiscovery } from './hooks/useLanDiscovery';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { packFilesToZip } from './utils/fileScanner';
-import type { StagedBatch, ZipProgressState } from './types/transfer';
+import type {
+  IncomingPairRequest,
+  LanPeer,
+  StagedBatch,
+  ZipProgressState,
+} from './types/transfer';
 
 interface ToastState {
   id: number;
@@ -46,8 +55,11 @@ export default function App() {
 
   const [zipProgress, setZipProgress] = useState<ZipProgressState>(INITIAL_ZIP_STATE);
   const [stagedBatch, setStagedBatch] = useState<StagedBatch | null>(null);
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [incomingRequest, setIncomingRequest] = useState<IncomingPairRequest | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isOnline = useOnlineStatus();
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -119,6 +131,37 @@ export default function App() {
     },
   });
 
+  const isConnected = connectionState === 'connected';
+
+  const {
+    status: discoveryStatus,
+    nearbyDevices,
+    refresh: refreshDiscovery,
+    sendPairRequest,
+  } = useLanDiscovery({
+    roomId,
+    isConnected,
+    onIncomingPairRequest: (req) => {
+      setIncomingRequest(req);
+    },
+  });
+
+  const handleSelectLanPeer = useCallback(
+    (peer: LanPeer) => {
+      if (isConnected && peer.roomId === roomId) return;
+      notify(`Đang kết nối tới ${peer.deviceName}...`, 'info');
+      sendPairRequest(peer.id);
+      connectToRoom(peer.roomId);
+    },
+    [connectToRoom, isConnected, notify, roomId, sendPairRequest]
+  );
+
+  const handleAcceptPairRequest = useCallback(() => {
+    if (!incomingRequest) return;
+    connectToRoom(incomingRequest.roomId);
+    setIncomingRequest(null);
+  }, [connectToRoom, incomingRequest]);
+
   // Automatically clear in-memory guest history and revoke blob URLs when exiting the page
   useEffect(() => {
     const handleExit = () => {
@@ -134,7 +177,6 @@ export default function App() {
     };
   }, [user, wipeAllSession]);
 
-  const isConnected = connectionState === 'connected';
   const isTransferring = activities.some(
     (item) =>
       item.kind === 'file' && (item.status === 'transferring' || item.status === 'queued')
@@ -244,10 +286,43 @@ export default function App() {
         onSignOut={() => void signOutUser()}
       />
 
+      {!isOnline && (
+        <div className="bg-amber-500 text-white text-xs font-medium py-2 px-4 flex items-center justify-center gap-2">
+          <WifiOff className="w-3.5 h-3.5 shrink-0" />
+          <span>Bạn đang ngoại tuyến — giao diện vẫn mở được từ bộ nhớ đệm.</span>
+        </div>
+      )}
+
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+        {/* Incoming Pair Request Banner */}
+        {incomingRequest && !isConnected && (
+          <div className="mb-6 rounded-2xl border border-[#0F62FE]/40 dark:border-[#4589FF]/50 bg-[#0F62FE]/5 dark:bg-[#4589FF]/10 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="text-sm text-slate-900 dark:text-slate-100">
+              <strong className="font-semibold">{incomingRequest.fromName}</strong> trong cùng mạng Wi-Fi muốn kết nối với bạn (Phòng{' '}
+              <span className="font-mono">{incomingRequest.roomId}</span>).
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleAcceptPairRequest}
+                className="min-h-[38px] px-4 rounded-lg bg-[#0F62FE] dark:bg-[#4589FF] hover:bg-[#0353E9] text-white text-xs font-medium transition-colors cursor-pointer"
+              >
+                Chấp nhận
+              </button>
+              <button
+                type="button"
+                onClick={() => setIncomingRequest(null)}
+                className="min-h-[38px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#121721] text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                Bỏ qua
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Left Column: Pairing & Connection */}
-          <div className="lg:col-span-4 lg:sticky lg:top-24">
+          {/* Left Column: QR Pairing + Automatic LAN/Wi-Fi Discovery */}
+          <div className="lg:col-span-4 flex flex-col gap-6 lg:sticky lg:top-24">
             <ConnectionPanel
               roomId={roomId}
               shareUrl={shareUrl}
@@ -260,7 +335,17 @@ export default function App() {
               onConnectRoom={connectToRoom}
               onRegenerateRoom={regenerateRoom}
               onDisconnect={disconnectCurrent}
+              onOpenScanner={() => setScannerOpen(true)}
               onCopySuccess={(label) => notify(label, 'success')}
+            />
+
+            <LanDiscoveryCard
+              status={discoveryStatus}
+              peers={nearbyDevices}
+              activeRoomId={roomId}
+              isConnected={isConnected}
+              onRefresh={refreshDiscovery}
+              onSelectPeer={handleSelectLanPeer}
             />
           </div>
 
@@ -302,6 +387,15 @@ export default function App() {
           ? 'Truyền trực tiếp qua WebRTC · Chỉ lưu tên tệp, dung lượng và ngày giờ vào tài khoản Google của bạn'
           : 'Truyền trực tiếp qua WebRTC · Không bắt buộc đăng nhập · Lịch sử tự động xóa khi thoát trang'}
       </footer>
+
+      <QrScannerModal
+        open={scannerOpen}
+        onClose={() => setScannerOpen(false)}
+        onScanRoom={(scannedRoomId) => {
+          notify(`Đã quét mã phòng ${scannedRoomId}, đang kết nối...`, 'info');
+          connectToRoom(scannedRoomId);
+        }}
+      />
 
       {/* Toast Notification */}
       {toast && (

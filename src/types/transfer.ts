@@ -121,3 +121,20 @@ export interface SavedTransferRecord extends CompletedTransferPayload {
   ownerId: string;
   createdAtMs: number;
 }
+
+export type DeviceType = 'mobile' | 'tablet' | 'desktop';
+
+export interface LanPeer {
+  id: string;
+  roomId: string;
+  deviceName: string;
+  deviceType: DeviceType;
+  isAvailable: boolean;
+}
+
+export interface IncomingPairRequest {
+  fromId: string;
+  fromName: string;
+  fromType: DeviceType;
+  roomId: string;
+}

@@ -1,6 +1,7 @@
 import { Loader2, LogOut, Moon, Sun } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type { ConnectionState } from '../types/transfer';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface HeaderProps {
   connectionState: ConnectionState;
@@ -165,6 +166,8 @@ export function Header({
               <span className="sm:hidden">Đăng nhập</span>
             </button>
           )}
+
+          <PWAInstallButton />
 
           <button
             type="button"

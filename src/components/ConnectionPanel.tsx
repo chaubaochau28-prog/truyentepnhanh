@@ -1,6 +1,8 @@
 import { useState, type FormEvent } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import {
+  AlertCircle,
+  Camera,
   Check,
   Copy,
   Link2,
@@ -9,7 +11,6 @@ import {
   Smartphone,
   Unplug,
   Wifi,
-  AlertCircle,
 } from 'lucide-react';
 import type { ConnectionState } from '../types/transfer';
 import { normalizeRoomId } from '../utils/format';
@@ -26,6 +27,7 @@ interface ConnectionPanelProps {
   onConnectRoom: (targetRoomId: string) => void;
   onRegenerateRoom: () => void;
   onDisconnect: () => void;
+  onOpenScanner: () => void;
   onCopySuccess: (label: string) => void;
 }
 
@@ -41,6 +43,7 @@ export function ConnectionPanel({
   onConnectRoom,
   onRegenerateRoom,
   onDisconnect,
+  onOpenScanner,
   onCopySuccess,
 }: ConnectionPanelProps) {
   const [manualCode, setManualCode] = useState('');
@@ -204,6 +207,15 @@ export function ConnectionPanel({
                   {copiedLink ? 'Đã chép' : 'Chép link'}
                 </button>
               </div>
+
+              <button
+                type="button"
+                onClick={onOpenScanner}
+                className="w-full min-h-[42px] px-4 inline-flex items-center justify-center gap-2 rounded-lg bg-[#0F62FE] dark:bg-[#4589FF] hover:bg-[#0353E9] dark:hover:bg-[#5E9CFF] text-white text-sm font-medium transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Camera className="w-4 h-4 shrink-0" />
+                Quét mã QR bằng máy ảnh
+              </button>
             </div>
           </div>
 

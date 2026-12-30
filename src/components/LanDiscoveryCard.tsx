@@ -1,0 +1,125 @@
+import { Laptop, Loader2, Radar, RefreshCw, Smartphone, Tablet } from 'lucide-react';
+import type { DiscoveryStatus } from '../hooks/useLanDiscovery';
+import type { DeviceType, LanPeer } from '../types/transfer';
+
+interface LanDiscoveryCardProps {
+  status: DiscoveryStatus;
+  peers: LanPeer[];
+  activeRoomId: string;
+  isConnected: boolean;
+  onRefresh: () => void;
+  onSelectPeer: (peer: LanPeer) => void;
+}
+
+function DeviceGlyph({ type }: { type: DeviceType }) {
+  if (type === 'mobile') return <Smartphone className="w-5 h-5" />;
+  if (type === 'tablet') return <Tablet className="w-5 h-5" />;
+  return <Laptop className="w-5 h-5" />;
+}
+
+export function LanDiscoveryCard({
+  status,
+  peers,
+  activeRoomId,
+  isConnected,
+  onRefresh,
+  onSelectPeer,
+}: LanDiscoveryCardProps) {
+  return (
+    <section
+      aria-label="Thiết bị cùng mạng Wi-Fi/LAN"
+      className="bg-white dark:bg-[#121721] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 flex flex-col gap-4"
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <Radar
+              className={`w-4 h-4 shrink-0 ${
+                status === 'ready'
+                  ? 'text-[#0F62FE] dark:text-[#4589FF]'
+                  : 'text-slate-400'
+              }`}
+            />
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 truncate">
+              Cùng mạng Wi-Fi / LAN
+            </h2>
+          </div>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            {status === 'ready'
+              ? peers.length > 0
+                ? `Tìm thấy ${peers.length} thiết bị đang mở — chạm để kết nối ngay.`
+                : 'Đang tự động dò tìm thiết bị khác cùng mạng Wi-Fi...'
+              : status === 'connecting'
+                ? 'Đang kết nối bộ dò tìm mạng nội bộ...'
+                : 'Tự dò tìm LAN không khả dụng trên máy chủ này.'}
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={onRefresh}
+          title="Tìm lại thiết bị"
+          aria-label="Tìm lại thiết bị"
+          className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+        >
+          <RefreshCw className={`w-4 h-4 ${status === 'connecting' ? 'animate-spin' : ''}`} />
+        </button>
+      </div>
+
+      {status === 'connecting' && peers.length === 0 ? (
+        <div className="py-4 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+          <Loader2 className="w-4 h-4 animate-spin text-[#0F62FE] dark:text-[#4589FF]" />
+          <span>Đang quét mạng nội bộ...</span>
+        </div>
+      ) : status === 'unavailable' ? (
+        <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E14] border border-slate-200/70 dark:border-slate-800 px-3.5 py-3 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+          Bạn vẫn có thể kết nối siêu tốc bằng cách <strong className="font-medium text-slate-700 dark:text-slate-300">quét mã QR</strong> hoặc <strong className="font-medium text-slate-700 dark:text-slate-300">nhập mã phòng</strong> ở khung trên.
+        </div>
+      ) : peers.length === 0 ? (
+        <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E14] border border-dashed border-slate-200 dark:border-slate-800 px-4 py-5 text-center text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+          Mở ứng dụng này trên điện thoại hoặc máy tính khác dùng chung mạng Wi-Fi để thiết bị tự động hiện ra tại đây.
+        </div>
+      ) : (
+        <ul className="divide-y divide-slate-100 dark:divide-slate-800/80">
+          {peers.map((peer) => {
+            const isCurrentPartner = isConnected && peer.roomId === activeRoomId;
+            return (
+              <li
+                key={peer.id}
+                className="py-3 first:pt-0 last:pb-0 flex items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0">
+                    <DeviceGlyph type={peer.deviceType} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {peer.deviceName}
+                    </div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                      Phòng {peer.roomId}
+                      {!peer.isAvailable && !isCurrentPartner ? ' · Đang bận' : ''}
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => onSelectPeer(peer)}
+                  disabled={isCurrentPartner}
+                  className={`min-h-[38px] px-3.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    isCurrentPartner
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900 cursor-default'
+                      : 'bg-[#0F62FE] dark:bg-[#4589FF] hover:bg-[#0353E9] dark:hover:bg-[#5E9CFF] text-white'
+                  }`}
+                >
+                  {isCurrentPartner ? 'Đã nối' : 'Kết nối'}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}

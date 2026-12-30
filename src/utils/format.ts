@@ -122,6 +122,46 @@ export function detectDeviceName(): string {
   return 'Trình duyệt web';
 }
 
+export function detectDeviceType(): 'mobile' | 'tablet' | 'desktop' {
+  if (typeof navigator === 'undefined') return 'desktop';
+  const ua = navigator.userAgent;
+  if (/iPad/i.test(ua)) return 'tablet';
+  if (/Android/i.test(ua) && !/Mobile/i.test(ua)) return 'tablet';
+  if (/iPhone|iPod|Android.*Mobile|Mobile/i.test(ua)) return 'mobile';
+  return 'desktop';
+}
+
+export function extractRoomIdFromScan(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // Try parsing as URL with ?room=<ID>
+  try {
+    const parsed = new URL(trimmed);
+    const param = parsed.searchParams.get('room');
+    if (param) {
+      const normalized = normalizeRoomId(param);
+      if (normalized.length >= 4) return normalized;
+    }
+  } catch {
+    // Not a full URL; check query pattern or raw room code
+  }
+
+  const queryMatch = trimmed.match(/[?&]room=([A-Za-z0-9]+)/i);
+  if (queryMatch && queryMatch[1]) {
+    const normalized = normalizeRoomId(queryMatch[1]);
+    if (normalized.length >= 4) return normalized;
+  }
+
+  // Fallback: direct room code string (e.g. AB12CD)
+  const direct = normalizeRoomId(trimmed);
+  if (/^[A-Z0-9]{4,12}$/.test(direct) && !trimmed.includes(' ')) {
+    return direct;
+  }
+
+  return null;
+}
+
 export function isImageMime(mimeType: string, name: string): boolean {
   if (mimeType && mimeType.startsWith('image/')) return true;
   return /\.(png|jpe?g|gif|webp|avif|bmp)$/i.test(name);
