@@ -1,12 +1,16 @@
-import { Laptop, Loader2, Radar, RefreshCw, Smartphone, Tablet } from 'lucide-react';
-import type { DiscoveryStatus } from '../hooks/useLanDiscovery';
+import { useState, type FormEvent } from 'react';
+import { Check, Laptop, Loader2, Pencil, Radar, RefreshCw, Smartphone, Tablet, X } from 'lucide-react';
+import type { DiscoveryStatus, DiscoveryTransport } from '../hooks/useLanDiscovery';
 import type { DeviceType, LanPeer } from '../types/transfer';
 
 interface LanDiscoveryCardProps {
   status: DiscoveryStatus;
+  transport: DiscoveryTransport;
   peers: LanPeer[];
+  deviceName: string;
   activeRoomId: string;
   isConnected: boolean;
+  onChangeDeviceName: (name: string) => void;
   onRefresh: () => void;
   onSelectPeer: (peer: LanPeer) => void;
 }
@@ -19,12 +23,24 @@ function DeviceGlyph({ type }: { type: DeviceType }) {
 
 export function LanDiscoveryCard({
   status,
+  transport,
   peers,
+  deviceName,
   activeRoomId,
   isConnected,
+  onChangeDeviceName,
   onRefresh,
   onSelectPeer,
 }: LanDiscoveryCardProps) {
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState(deviceName);
+
+  const handleSaveName = (e: FormEvent) => {
+    e.preventDefault();
+    onChangeDeviceName(nameDraft);
+    setEditingName(false);
+  };
+
   return (
     <section
       aria-label="Thiết bị cùng mạng Wi-Fi/LAN"
@@ -48,7 +64,9 @@ export function LanDiscoveryCard({
             {status === 'ready'
               ? peers.length > 0
                 ? `Tìm thấy ${peers.length} thiết bị đang mở — chạm để kết nối ngay.`
-                : 'Đang tự động dò tìm thiết bị khác cùng mạng Wi-Fi...'
+                : transport === 'http'
+                  ? 'Đang tự dò thiết bị (chế độ tương thích mạng)...'
+                  : 'Đang tự động dò tìm thiết bị khác cùng mạng Wi-Fi...'
               : status === 'connecting'
                 ? 'Đang kết nối bộ dò tìm mạng nội bộ...'
                 : 'Tự dò tìm LAN không khả dụng trên máy chủ này.'}
@@ -65,6 +83,56 @@ export function LanDiscoveryCard({
           <RefreshCw className={`w-4 h-4 ${status === 'connecting' ? 'animate-spin' : ''}`} />
         </button>
       </div>
+
+      {/* Editable local device label so identical devices are easy to tell apart */}
+      {editingName ? (
+        <form onSubmit={handleSaveName} className="flex items-center gap-1.5">
+          <input
+            type="text"
+            value={nameDraft}
+            onChange={(e) => setNameDraft(e.target.value)}
+            maxLength={40}
+            autoFocus
+            placeholder="Đặt tên thiết bị này..."
+            className="flex-1 min-w-0 min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0E14] text-xs text-slate-900 dark:text-slate-100"
+          />
+          <button
+            type="submit"
+            aria-label="Lưu tên thiết bị"
+            className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg bg-[#0F62FE] dark:bg-[#4589FF] text-white cursor-pointer shrink-0"
+          >
+            <Check className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setNameDraft(deviceName);
+              setEditingName(false);
+            }}
+            aria-label="Hủy"
+            className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </form>
+      ) : (
+        <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+          <span className="truncate">
+            Hiển thị là: <strong className="font-medium text-slate-700 dark:text-slate-200">{deviceName}</strong>
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setNameDraft(deviceName);
+              setEditingName(true);
+            }}
+            className="inline-flex items-center gap-1 text-[#0F62FE] dark:text-[#60A5FA] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Pencil className="w-3 h-3" />
+            Đổi tên
+          </button>
+        </div>
+      )}
 
       {status === 'connecting' && peers.length === 0 ? (
         <div className="py-4 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">

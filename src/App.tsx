@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Info, AlertCircle, WifiOff, X } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  Info,
+  WifiOff,
+  X,
+} from 'lucide-react';
 import { Header } from './components/Header';
 import { ConnectionPanel } from './components/ConnectionPanel';
 import { LanDiscoveryCard } from './components/LanDiscoveryCard';
@@ -10,6 +18,7 @@ import { usePeerTransfer } from './hooks/usePeerTransfer';
 import { useAuthHistory } from './hooks/useAuthHistory';
 import { useLanDiscovery } from './hooks/useLanDiscovery';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
+import { FIREBASE_PROJECT_ID } from './lib/firebase';
 import { packFilesToZip } from './utils/fileScanner';
 import type {
   IncomingPairRequest,
@@ -97,6 +106,8 @@ export default function App() {
   const {
     user,
     isSigningIn,
+    authError,
+    clearAuthError,
     savedRecords,
     isLoadingHistory,
     historyError,
@@ -136,7 +147,10 @@ export default function App() {
 
   const {
     status: discoveryStatus,
+    transport: discoveryTransport,
     nearbyDevices,
+    deviceName,
+    setDeviceName,
     refresh: refreshDiscovery,
     sendPairRequest,
   } = useLanDiscovery({
@@ -295,6 +309,74 @@ export default function App() {
       )}
 
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+        {/* Persistent Google Sign-In Error Diagnostic Banner */}
+        {authError && !user && (
+          <div className="mb-6 rounded-2xl border border-rose-200 dark:border-rose-900/70 bg-rose-50/90 dark:bg-rose-950/40 px-4 py-3.5 flex flex-col gap-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5 text-sm text-rose-900 dark:text-rose-100">
+                <AlertCircle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <div className="font-semibold">
+                    Đăng nhập Google chưa thành công{' '}
+                    <span className="font-mono text-xs font-normal text-rose-700 dark:text-rose-300">
+                      ({authError.code})
+                    </span>
+                  </div>
+                  <p className="text-xs sm:text-sm text-rose-800 dark:text-rose-200 leading-relaxed">
+                    {authError.message}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={clearAuthError}
+                aria-label="Đóng thông báo lỗi"
+                className="p-1 rounded-lg text-rose-500 hover:bg-rose-100 dark:hover:bg-rose-900/40 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pl-7">
+              {authError.needsDomainAuthorization && authError.hostname && (
+                <>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(authError.hostname);
+                        notify(`Đã sao chép tên miền: ${authError.hostname}`, 'success');
+                      } catch {
+                        notify(authError.hostname, 'info');
+                      }
+                    }}
+                    className="min-h-[36px] px-3 inline-flex items-center gap-1.5 rounded-lg bg-white dark:bg-[#121721] border border-rose-200 dark:border-rose-800 text-xs font-medium text-rose-800 dark:text-rose-200 hover:bg-rose-100/60 dark:hover:bg-rose-900/30 cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    Chép tên miền: <span className="font-mono">{authError.hostname}</span>
+                  </button>
+                  <a
+                    href={`https://console.firebase.google.com/project/${FIREBASE_PROJECT_ID}/authentication/settings`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="min-h-[36px] px-3 inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium cursor-pointer"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    Mở Firebase Authorized domains
+                  </a>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => void signInWithGoogle()}
+                className="min-h-[36px] px-3 inline-flex items-center gap-1.5 rounded-lg bg-white dark:bg-[#121721] border border-rose-200 dark:border-rose-800 text-xs font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Thử đăng nhập lại
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Incoming Pair Request Banner */}
         {incomingRequest && !isConnected && (
           <div className="mb-6 rounded-2xl border border-[#0F62FE]/40 dark:border-[#4589FF]/50 bg-[#0F62FE]/5 dark:bg-[#4589FF]/10 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -342,9 +424,12 @@ export default function App() {
 
             <LanDiscoveryCard
               status={discoveryStatus}
+              transport={discoveryTransport}
               peers={nearbyDevices}
+              deviceName={deviceName}
               activeRoomId={roomId}
               isConnected={isConnected}
+              onChangeDeviceName={setDeviceName}
               onRefresh={refreshDiscovery}
               onSelectPeer={handleSelectLanPeer}
             />
