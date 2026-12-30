@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { IncomingPairRequest, LanPeer } from '../types/transfer';
 import { detectDeviceName, detectDeviceType } from '../utils/format';
-import { gatherNetworkHints } from '../utils/networkHints';
+import {
+  gatherNetworkHintsWithFallback,
+  hashNetworkToken,
+} from '../utils/networkHints';
+import { P2pLanLobby } from '../utils/p2pLanLobby';
 
 export type DiscoveryStatus = 'connecting' | 'ready' | 'unavailable';
-export type DiscoveryTransport = 'ws' | 'http' | 'none';
+export type DiscoveryTransport = 'ws' | 'http' | 'p2p' | 'none';
 
 interface UseLanDiscoveryOptions {
   roomId: string;
@@ -20,9 +24,11 @@ export function useLanDiscovery({
   isConnected,
   onIncomingPairRequest,
 }: UseLanDiscoveryOptions) {
-  const [status, setStatus] = useState<DiscoveryStatus>('connecting');
-  const [transport, setTransport] = useState<DiscoveryTransport>('none');
-  const [nearbyDevices, setNearbyDevices] = useState<LanPeer[]>([]);
+  const [serverStatus, setServerStatus] = useState<DiscoveryStatus>('connecting');
+  const [serverTransport, setServerTransport] = useState<'ws' | 'http' | 'none'>('none');
+  const [p2pStatus, setP2pStatus] = useState<DiscoveryStatus>('connecting');
+  const [serverPeers, setServerPeers] = useState<LanPeer[]>([]);
+  const [p2pPeers, setP2pPeers] = useState<LanPeer[]>([]);
   const [deviceName, setDeviceNameState] = useState<string>(() => {
     try {
       const saved = localStorage.getItem(DEVICE_NAME_STORAGE_KEY);
@@ -35,10 +41,19 @@ export function useLanDiscovery({
 
   const wsRef = useRef<WebSocket | null>(null);
   const selfIdRef = useRef<string>('');
+  const p2pSelfIdRef = useRef<string>(
+    typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `p2p-${Math.random().toString(36).slice(2, 12)}`
+  );
+  const lobbyRef = useRef<P2pLanLobby | null>(null);
+  const serverPeersRef = useRef<LanPeer[]>([]);
+  const p2pPeersRef = useRef<LanPeer[]>([]);
   const stunHintsRef = useRef<string[]>([]);
+  const lastHintKeyRef = useRef<string>('');
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const modeRef = useRef<DiscoveryTransport>('none');
+  const modeRef = useRef<'ws' | 'http' | 'none'>('none');
   const retryCountRef = useRef(0);
   const unmountedRef = useRef(false);
   const roomIdRef = useRef(roomId);
@@ -62,6 +77,25 @@ export function useLanDiscovery({
   useEffect(() => {
     onRequestRef.current = onIncomingPairRequest;
   }, [onIncomingPairRequest]);
+
+  useEffect(() => {
+    serverPeersRef.current = serverPeers;
+  }, [serverPeers]);
+
+  useEffect(() => {
+    p2pPeersRef.current = p2pPeers;
+  }, [p2pPeers]);
+
+  const getLobbyProfile = useCallback(
+    () => ({
+      selfId: p2pSelfIdRef.current,
+      roomId: roomIdRef.current,
+      deviceName: deviceNameRef.current,
+      deviceType: deviceTypeRef.current,
+      isAvailable: isAvailableRef.current,
+    }),
+    []
+  );
 
   const setDeviceName = useCallback((nextRaw: string) => {
     const cleaned = nextRaw.trim().slice(0, 40) || detectDeviceName();
@@ -117,6 +151,8 @@ export function useLanDiscovery({
         }),
       });
       if (!res.ok) return false;
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) return false;
       const data = (await res.json()) as {
         selfId?: string;
         peers?: LanPeer[];
@@ -124,7 +160,7 @@ export function useLanDiscovery({
       };
       if (unmountedRef.current) return false;
       if (data.selfId) selfIdRef.current = data.selfId;
-      if (Array.isArray(data.peers)) setNearbyDevices(data.peers);
+      if (Array.isArray(data.peers)) setServerPeers(data.peers);
       if (Array.isArray(data.requests)) {
         for (const req of data.requests) {
           onRequestRef.current?.(req);
@@ -144,15 +180,15 @@ export function useLanDiscovery({
 
     if (!ok) {
       modeRef.current = 'none';
-      setTransport('none');
-      setStatus('unavailable');
-      setNearbyDevices([]);
+      setServerTransport('none');
+      setServerStatus('unavailable');
+      setServerPeers([]);
       return;
     }
 
     modeRef.current = 'http';
-    setTransport('http');
-    setStatus('ready');
+    setServerTransport('http');
+    setServerStatus('ready');
 
     pollTimerRef.current = setInterval(() => {
       if (document.visibilityState === 'hidden') return;
@@ -177,7 +213,7 @@ export function useLanDiscovery({
       wsRef.current = null;
     }
 
-    setStatus('connecting');
+    setServerStatus('connecting');
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${protocol}//${window.location.host}/ws/discovery`;
 
@@ -191,7 +227,7 @@ export function useLanDiscovery({
     }
     wsRef.current = ws;
 
-    // If WS handshake takes too long (blocked by proxy), switch quickly to HTTP polling
+    // If WS handshake takes too long (blocked by proxy or static host), fall back quickly
     const handshakeTimeout = setTimeout(() => {
       if (!opened && wsRef.current === ws) {
         try {
@@ -200,7 +236,7 @@ export function useLanDiscovery({
           // Ignore
         }
       }
-    }, 3500);
+    }, 2500);
 
     ws.onopen = () => {
       clearTimeout(handshakeTimeout);
@@ -208,8 +244,8 @@ export function useLanDiscovery({
       opened = true;
       retryCountRef.current = 0;
       modeRef.current = 'ws';
-      setTransport('ws');
-      setStatus('ready');
+      setServerTransport('ws');
+      setServerStatus('ready');
       sendWsAnnounce();
     };
 
@@ -221,7 +257,7 @@ export function useLanDiscovery({
           selfIdRef.current = data.selfId;
         } else if (data.type === 'presence:list' && Array.isArray(data.peers)) {
           if (typeof data.selfId === 'string') selfIdRef.current = data.selfId;
-          setNearbyDevices(data.peers as LanPeer[]);
+          setServerPeers(data.peers as LanPeer[]);
         } else if (data.type === 'pair:request' && typeof data.roomId === 'string') {
           onRequestRef.current?.({
             fromId: String(data.fromId || ''),
@@ -244,7 +280,6 @@ export function useLanDiscovery({
       wsRef.current = null;
 
       if (!opened) {
-        // WS handshake blocked or failed -> immediately fall back to HTTP REST discovery
         void startHttpFallback();
         return;
       }
@@ -264,24 +299,66 @@ export function useLanDiscovery({
     };
   }, [sendWsAnnounce, startHttpFallback, stopPolling]);
 
-  // Gather STUN IPv4/IPv6 network hints in background so dual-stack devices on same Wi-Fi always match
+  const initOrUpdateP2pLobby = useCallback(
+    async (tokens: string[]) => {
+      if (unmountedRef.current) return;
+      if (tokens.length === 0) {
+        setP2pStatus('unavailable');
+        return;
+      }
+      const key = tokens.join('|');
+      if (key === lastHintKeyRef.current && lobbyRef.current) {
+        lobbyRef.current.refresh();
+        return;
+      }
+      lastHintKeyRef.current = key;
+
+      const hashes = await Promise.all(tokens.map((t) => hashNetworkToken(t)));
+      if (unmountedRef.current) return;
+
+      lobbyRef.current?.destroy();
+      setP2pStatus('connecting');
+      lobbyRef.current = new P2pLanLobby(hashes, getLobbyProfile, {
+        onPeersChange: (peers) => {
+          if (!unmountedRef.current) setP2pPeers(peers);
+        },
+        onPairRequest: (req) => {
+          if (!unmountedRef.current) onRequestRef.current?.(req);
+        },
+        onReady: () => {
+          if (!unmountedRef.current) setP2pStatus('ready');
+        },
+        onUnavailable: () => {
+          if (!unmountedRef.current) {
+            setP2pStatus('unavailable');
+            setP2pPeers([]);
+          }
+        },
+      });
+    },
+    [getLobbyProfile]
+  );
+
+  // Gather public IPv4/IPv6 tokens (STUN + ipify fallback) to power both dual-stack server matching
+  // and the serverless PeerJS Wi-Fi lobby (works on ais-pre, GitHub Pages, Firebase Hosting, PWAs)
   useEffect(() => {
     let active = true;
-    void gatherNetworkHints(1500).then((hints) => {
-      if (!active || hints.length === 0) return;
+    void gatherNetworkHintsWithFallback(2200).then((hints) => {
+      if (!active) return;
       stunHintsRef.current = hints;
       if (modeRef.current === 'ws') {
         sendWsAnnounce();
       } else if (modeRef.current === 'http') {
         void sendHttpAnnounce();
       }
+      void initOrUpdateP2pLobby(hints);
     });
     return () => {
       active = false;
     };
-  }, [sendHttpAnnounce, sendWsAnnounce]);
+  }, [initOrUpdateP2pLobby, sendHttpAnnounce, sendWsAnnounce]);
 
-  // Initial mount & clean exit beacon for HTTP fallback peers
+  // Initial mount & clean exit lifecycle
   useEffect(() => {
     unmountedRef.current = false;
     connectWs();
@@ -293,6 +370,9 @@ export function useLanDiscovery({
         });
         navigator.sendBeacon('/api/discovery/leave', blob);
       }
+      lobbyRef.current?.destroy();
+      lobbyRef.current = null;
+      lastHintKeyRef.current = '';
     };
 
     const handleVisibility = () => {
@@ -305,12 +385,18 @@ export function useLanDiscovery({
           retryCountRef.current = 0;
           connectWs();
         }
+        lobbyRef.current?.refresh();
       }
     };
 
     const handleOnline = () => {
       retryCountRef.current = 0;
       connectWs();
+      void gatherNetworkHintsWithFallback(2200).then((hints) => {
+        if (unmountedRef.current) return;
+        stunHintsRef.current = hints;
+        void initOrUpdateP2pLobby(hints);
+      });
     };
 
     window.addEventListener('pagehide', handleLeave);
@@ -334,20 +420,25 @@ export function useLanDiscovery({
         wsRef.current = null;
       }
     };
-  }, [connectWs, sendHttpAnnounce, sendWsAnnounce, stopPolling]);
+  }, [connectWs, initOrUpdateP2pLobby, sendHttpAnnounce, sendWsAnnounce, stopPolling]);
 
   // Re-announce whenever roomId, availability, or custom deviceName changes
   useEffect(() => {
-    if (status !== 'ready') return;
-    if (modeRef.current === 'ws') {
-      sendWsAnnounce();
-    } else if (modeRef.current === 'http') {
-      void sendHttpAnnounce();
+    if (serverStatus === 'ready') {
+      if (modeRef.current === 'ws') {
+        sendWsAnnounce();
+      } else if (modeRef.current === 'http') {
+        void sendHttpAnnounce();
+      }
     }
-  }, [roomId, isConnected, deviceName, status, sendWsAnnounce, sendHttpAnnounce]);
+    if (p2pStatus === 'ready') {
+      lobbyRef.current?.notifyProfileChange();
+    }
+  }, [roomId, isConnected, deviceName, serverStatus, p2pStatus, sendWsAnnounce, sendHttpAnnounce]);
 
   const refresh = useCallback(() => {
-    void gatherNetworkHints(1200).then((hints) => {
+    void gatherNetworkHintsWithFallback(2000).then((hints) => {
+      if (unmountedRef.current) return;
       if (hints.length > 0) stunHintsRef.current = hints;
       if (modeRef.current === 'ws' && wsRef.current?.readyState === WebSocket.OPEN) {
         sendWsAnnounce();
@@ -362,28 +453,64 @@ export function useLanDiscovery({
         retryCountRef.current = 0;
         connectWs();
       }
+      void initOrUpdateP2pLobby(hints);
     });
-  }, [connectWs, sendHttpAnnounce, sendWsAnnounce]);
+  }, [connectWs, initOrUpdateP2pLobby, sendHttpAnnounce, sendWsAnnounce]);
 
   const sendPairRequest = useCallback((targetId: string) => {
-    if (modeRef.current === 'ws' && wsRef.current?.readyState === WebSocket.OPEN) {
-      try {
-        wsRef.current.send(JSON.stringify({ type: 'pair:request', targetId }));
+    // Route request through whichever discovery plane holds this peer
+    const inServer = serverPeersRef.current.some((p) => p.id === targetId);
+    const inP2p = p2pPeersRef.current.some((p) => p.id === targetId);
+
+    if (inServer || !inP2p) {
+      if (modeRef.current === 'ws' && wsRef.current?.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(JSON.stringify({ type: 'pair:request', targetId }));
+          return true;
+        } catch {
+          // Fall through to P2P
+        }
+      }
+      if (modeRef.current === 'http' && selfIdRef.current && inServer) {
+        void fetch('/api/discovery/pair-request', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fromId: selfIdRef.current, targetId }),
+        }).catch(() => {});
         return true;
-      } catch {
-        return false;
       }
     }
-    if (modeRef.current === 'http' && selfIdRef.current) {
-      void fetch('/api/discovery/pair-request', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ fromId: selfIdRef.current, targetId }),
-      }).catch(() => {});
-      return true;
+
+    if (lobbyRef.current) {
+      return lobbyRef.current.sendPairRequest(targetId);
     }
     return false;
   }, []);
+
+  // Merge peers from server discovery and serverless P2P Wi-Fi lobby, deduplicated by roomId
+  const nearbyDevices: LanPeer[] = [];
+  const seenRoomIds = new Set<string>();
+  const normalizedSelfRoom = roomId.trim().toUpperCase();
+  for (const peer of [...serverPeers, ...p2pPeers]) {
+    const peerRoom = peer.roomId.trim().toUpperCase();
+    if (!peerRoom || peerRoom === normalizedSelfRoom || seenRoomIds.has(peerRoom)) continue;
+    seenRoomIds.add(peerRoom);
+    nearbyDevices.push(peer);
+  }
+
+  const status: DiscoveryStatus =
+    serverStatus === 'ready' || p2pStatus === 'ready'
+      ? 'ready'
+      : serverStatus === 'connecting' || p2pStatus === 'connecting'
+        ? 'connecting'
+        : 'unavailable';
+
+  const transport: DiscoveryTransport =
+    serverTransport !== 'none'
+      ? serverTransport
+      : p2pStatus === 'ready'
+        ? 'p2p'
+        : 'none';
 
   return {
     status,

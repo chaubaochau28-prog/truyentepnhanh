@@ -139,3 +139,83 @@ export async function gatherNetworkHints(timeoutMs = 1500): Promise<string[]> {
 
   return Array.from(tokens).slice(0, 8);
 }
+
+async function fetchPublicIpToken(url: string, timeoutMs: number): Promise<string | null> {
+  if (typeof fetch === 'undefined') return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { ip?: unknown };
+    if (typeof data.ip !== 'string') return null;
+    return toMatchingToken(data.ip);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Gathers public IPv4/IPv6 network tokens using WebRTC STUN plus HTTPS ipify fallback
+ * so dual-stack devices (PC on IPv4, phone on IPv6) on the same Wi-Fi always share a key,
+ * even when STUN UDP or adblockers interfere with one method.
+ */
+export async function gatherNetworkHintsWithFallback(timeoutMs = 2200): Promise<string[]> {
+  const [stunRes, v4Res, v6Res] = await Promise.allSettled([
+    gatherNetworkHints(Math.min(timeoutMs, 1600)),
+    fetchPublicIpToken('https://api.ipify.org?format=json', timeoutMs),
+    fetchPublicIpToken('https://api6.ipify.org?format=json', timeoutMs),
+  ]);
+
+  const v4Tokens = new Set<string>();
+  const v6Tokens = new Set<string>();
+
+  const add = (token: string | null | undefined) => {
+    if (!token) return;
+    if (token.startsWith('v4:')) v4Tokens.add(token);
+    else if (token.startsWith('v6:')) v6Tokens.add(token);
+  };
+
+  if (stunRes.status === 'fulfilled') {
+    for (const t of stunRes.value) add(t);
+  }
+  if (v4Res.status === 'fulfilled') add(v4Res.value);
+  if (v6Res.status === 'fulfilled') add(v6Res.value);
+
+  // Put IPv4 tokens first so NATed Wi-Fi devices prioritize the shared router IPv4 lobby
+  return [...Array.from(v4Tokens).sort(), ...Array.from(v6Tokens).sort()].slice(0, 4);
+}
+
+/**
+ * Deterministically hashes a normalized network token using SHA-256 (client-side)
+ * so raw IP addresses are never sent to signaling servers or exposed to other devices.
+ */
+export async function hashNetworkToken(token: string): Promise<string> {
+  const salted = `tfnb-lan-v1:${token}`;
+  if (typeof crypto !== 'undefined' && crypto.subtle && typeof TextEncoder !== 'undefined') {
+    const bytes = new TextEncoder().encode(salted);
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    const hex = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    return hex.slice(0, 24);
+  }
+
+  // Lightweight non-crypto fallback for plain HTTP contexts lacking Web Crypto
+  let h1 = 0xdeadbeef ^ salted.length;
+  let h2 = 0x41c6ce57 ^ salted.length;
+  for (let i = 0; i < salted.length; i += 1) {
+    const ch = salted.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
+}

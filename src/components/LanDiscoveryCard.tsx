@@ -66,10 +66,12 @@ export function LanDiscoveryCard({
                 ? `Tìm thấy ${peers.length} thiết bị đang mở — chạm để kết nối ngay.`
                 : transport === 'http'
                   ? 'Đang tự dò thiết bị (chế độ tương thích mạng)...'
-                  : 'Đang tự động dò tìm thiết bị khác cùng mạng Wi-Fi...'
+                  : transport === 'p2p'
+                    ? 'Đang tự động dò thiết bị cùng mạng Wi-Fi (chế độ P2P)...'
+                    : 'Đang tự động dò tìm thiết bị khác cùng mạng Wi-Fi...'
               : status === 'connecting'
                 ? 'Đang kết nối bộ dò tìm mạng nội bộ...'
-                : 'Tự dò tìm LAN không khả dụng trên máy chủ này.'}
+                : 'Không thể kết nối bộ dò tìm tự động trên mạng này.'}
           </p>
         </div>
 
