@@ -7,6 +7,7 @@ interface LanDiscoveryCardProps {
   status: DiscoveryStatus;
   transport: DiscoveryTransport;
   peers: LanPeer[];
+  networkCodes: string[];
   deviceName: string;
   activeRoomId: string;
   isConnected: boolean;
@@ -25,6 +26,7 @@ export function LanDiscoveryCard({
   status,
   transport,
   peers,
+  networkCodes,
   deviceName,
   activeRoomId,
   isConnected,
@@ -136,6 +138,20 @@ export function LanDiscoveryCard({
         </div>
       )}
 
+      {networkCodes.length > 0 && (
+        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+          <span>
+            Nhóm mạng Wi-Fi:{' '}
+            <strong className="font-mono font-semibold text-slate-700 dark:text-slate-200 tracking-wide">
+              {networkCodes.join(' / ')}
+            </strong>
+          </span>
+          <span className="text-slate-400 dark:text-slate-500">
+            {transport === 'p2p' ? 'P2P' : transport === 'ws' ? 'WS' : transport === 'http' ? 'HTTP' : ''}
+          </span>
+        </div>
+      )}
+
       {status === 'connecting' && peers.length === 0 ? (
         <div className="py-4 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
           <Loader2 className="w-4 h-4 animate-spin text-[#0F62FE] dark:text-[#4589FF]" />
@@ -146,8 +162,13 @@ export function LanDiscoveryCard({
           Bạn vẫn có thể kết nối siêu tốc bằng cách <strong className="font-medium text-slate-700 dark:text-slate-300">quét mã QR</strong> hoặc <strong className="font-medium text-slate-700 dark:text-slate-300">nhập mã phòng</strong> ở khung trên.
         </div>
       ) : peers.length === 0 ? (
-        <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E14] border border-dashed border-slate-200 dark:border-slate-800 px-4 py-5 text-center text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-          Mở ứng dụng này trên điện thoại hoặc máy tính khác dùng chung mạng Wi-Fi để thiết bị tự động hiện ra tại đây.
+        <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E14] border border-dashed border-slate-200 dark:border-slate-800 px-4 py-4 text-center text-xs text-slate-500 dark:text-slate-400 leading-relaxed space-y-1.5">
+          <p>
+            Mở ứng dụng này trên thiết bị khác dùng chung Wi-Fi để tự động hiện ra tại đây.
+          </p>
+          <p className="text-[11px] text-slate-400 dark:text-slate-500">
+            Cả hai máy cần cùng <strong className="font-medium text-slate-600 dark:text-slate-300">Nhóm mạng Wi-Fi</strong> (tắt 4G, VPN / 1.1.1.1 / iCloud Private Relay).
+          </p>
         </div>
       ) : (
         <ul className="divide-y divide-slate-100 dark:divide-slate-800/80">

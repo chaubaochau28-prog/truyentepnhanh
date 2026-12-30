@@ -149,6 +149,7 @@ export default function App() {
     status: discoveryStatus,
     transport: discoveryTransport,
     nearbyDevices,
+    networkCodes,
     deviceName,
     setDeviceName,
     refresh: refreshDiscovery,
@@ -426,6 +427,7 @@ export default function App() {
               status={discoveryStatus}
               transport={discoveryTransport}
               peers={nearbyDevices}
+              networkCodes={networkCodes}
               deviceName={deviceName}
               activeRoomId={roomId}
               isConnected={isConnected}

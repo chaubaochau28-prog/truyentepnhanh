@@ -4,12 +4,13 @@ import type { DeviceType, IncomingPairRequest, LanPeer } from '../types/transfer
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
 const LOBBY_PREFIX = 'TFNB-LAN-';
-const HEARTBEAT_MS = 18000;
-const STALE_PEER_MS = 45000;
-const MAX_RETRIES = 4;
+const SLOT_COUNT = 4; // Redundant 4-slot mesh eliminates the 60s dead-hub outage after refresh/sleep
+const HEARTBEAT_MS = 12000;
+const STALE_PEER_MS = 40000;
 
 interface LobbyProfile {
   selfId: string;
@@ -19,9 +20,12 @@ interface LobbyProfile {
   isAvailable: boolean;
 }
 
-interface HubMemberRecord {
-  peer: LanPeer;
+interface ConnectedLink {
   conn: DataConnection;
+  direction: 'in' | 'out';
+  slotPeerId?: string;
+  peerInfo?: LanPeer;
+  relayedPeers: LanPeer[];
   lastSeen: number;
 }
 
@@ -62,35 +66,43 @@ function sanitizeType(raw: unknown): DeviceType {
   return raw === 'mobile' || raw === 'tablet' || raw === 'desktop' ? raw : 'desktop';
 }
 
+function slotIdFor(baseLobbyId: string, index: number): string {
+  return `${baseLobbyId}-${index}`;
+}
+
+/**
+ * Fault-tolerant 4-slot PeerJS mesh for a single hashed Wi-Fi network.
+ * Each device claims the first available anchor slot (-0..-3) or a random Peer ID if full,
+ * then connects to every other active slot so a single device refreshing/sleeping never breaks discovery.
+ */
 class SingleNetworkLobby {
-  private readonly lobbyId: string;
+  private readonly baseLobbyId: string;
   private readonly getProfile: () => LobbyProfile;
   private readonly onPeers: (lobbyId: string, peers: LanPeer[]) => void;
   private readonly onPairRequest: (req: IncomingPairRequest) => void;
   private readonly onState: (lobbyId: string, ready: boolean) => void;
 
   private peer: Peer | null = null;
-  private role: 'hub' | 'member' | 'none' = 'none';
-  private hostConn: DataConnection | null = null;
-  private members = new Map<string, HubMemberRecord>();
+  private mySlotIndex: number | null = null;
+  private links = new Map<string, ConnectedLink>(); // keyed by remote PeerJS ID
+  private connectingSlots = new Set<string>();
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-  private retryTimer: ReturnType<typeof setTimeout> | null = null;
-  private retries = 0;
   private destroyed = false;
+  private isReady = false;
 
   constructor(
-    lobbyId: string,
+    baseLobbyId: string,
     getProfile: () => LobbyProfile,
     onPeers: (lobbyId: string, peers: LanPeer[]) => void,
     onPairRequest: (req: IncomingPairRequest) => void,
     onState: (lobbyId: string, ready: boolean) => void
   ) {
-    this.lobbyId = lobbyId;
+    this.baseLobbyId = baseLobbyId;
     this.getProfile = getProfile;
     this.onPeers = onPeers;
     this.onPairRequest = onPairRequest;
     this.onState = onState;
-    this.tryBecomeHub();
+    this.claimNextSlot(0);
   }
 
   private clearTimers(): void {
@@ -98,30 +110,19 @@ class SingleNetworkLobby {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
-    if (this.retryTimer) {
-      clearTimeout(this.retryTimer);
-      this.retryTimer = null;
-    }
   }
 
   private disposePeer(): void {
     this.clearTimers();
-    this.members.forEach((m) => {
+    this.links.forEach((link) => {
       try {
-        m.conn.close();
+        link.conn.close();
       } catch {
         // Ignore
       }
     });
-    this.members.clear();
-    if (this.hostConn) {
-      try {
-        this.hostConn.close();
-      } catch {
-        // Ignore
-      }
-      this.hostConn = null;
-    }
+    this.links.clear();
+    this.connectingSlots.clear();
     if (this.peer) {
       try {
         this.peer.destroy();
@@ -130,76 +131,24 @@ class SingleNetworkLobby {
       }
       this.peer = null;
     }
-    this.role = 'none';
+    this.mySlotIndex = null;
+    this.isReady = false;
   }
 
-  private scheduleReelect(delayMs?: number): void {
-    if (this.destroyed) return;
-    if (this.retryTimer) clearTimeout(this.retryTimer);
-    if (this.retries >= MAX_RETRIES) {
-      this.onState(this.lobbyId, false);
-      return;
-    }
-    this.retries += 1;
-    const wait = delayMs ?? 350 + Math.floor(Math.random() * 650) + this.retries * 400;
-    this.retryTimer = setTimeout(() => {
-      if (!this.destroyed) this.tryBecomeHub();
-    }, wait);
-  }
-
-  private buildHubPeerList(excludeId: string, excludeRoomId: string): LanPeer[] {
-    const out: LanPeer[] = [];
-    const self = this.getProfile();
-    if (self.selfId !== excludeId && self.roomId && self.roomId !== excludeRoomId) {
-      out.push({
-        id: self.selfId,
-        roomId: self.roomId,
-        deviceName: self.deviceName,
-        deviceType: self.deviceType,
-        isAvailable: self.isAvailable,
-      });
-    }
-    const seenRooms = new Set<string>(out.map((p) => p.roomId));
-    this.members.forEach((m) => {
-      if (m.peer.id === excludeId) return;
-      if (excludeRoomId && m.peer.roomId === excludeRoomId) return;
-      if (seenRooms.has(m.peer.roomId)) return;
-      seenRooms.add(m.peer.roomId);
-      out.push(m.peer);
-    });
-    return out;
-  }
-
-  private broadcastPresenceFromHub(): void {
-    if (this.role !== 'hub' || this.destroyed) return;
-    const self = this.getProfile();
-    this.onPeers(this.lobbyId, this.buildHubPeerList(self.selfId, self.roomId));
-
-    this.members.forEach((member) => {
-      if (!member.conn.open) return;
-      try {
-        member.conn.send({
-          type: 'presence:list',
-          peers: this.buildHubPeerList(member.peer.id, member.peer.roomId),
-        });
-      } catch {
-        // Ignore write errors on closing channel
-      }
-    });
-  }
-
-  private tryBecomeHub(): void {
+  private claimNextSlot(slotIndex: number): void {
     if (this.destroyed) return;
     this.disposePeer();
 
+    const useRandomId = slotIndex >= SLOT_COUNT;
+    const desiredId = useRandomId ? undefined : slotIdFor(this.baseLobbyId, slotIndex);
+
     let peer: Peer;
     try {
-      peer = new Peer(this.lobbyId, {
-        debug: 0,
-        config: { iceServers: ICE_SERVERS },
-      });
+      peer = desiredId
+        ? new Peer(desiredId, { debug: 0, config: { iceServers: ICE_SERVERS } })
+        : new Peer({ debug: 0, config: { iceServers: ICE_SERVERS } });
     } catch {
-      this.scheduleReelect(1200);
+      this.onState(this.baseLobbyId, false);
       return;
     }
 
@@ -207,32 +156,23 @@ class SingleNetworkLobby {
 
     peer.on('open', () => {
       if (this.destroyed || this.peer !== peer) return;
-      this.role = 'hub';
-      this.retries = 0;
-      this.onState(this.lobbyId, true);
-      this.broadcastPresenceFromHub();
+      this.mySlotIndex = useRandomId ? null : slotIndex;
+      this.isReady = true;
+      this.onState(this.baseLobbyId, true);
+
+      // Connect immediately to all other anchor slots
+      this.probeOtherSlots();
 
       this.heartbeatTimer = setInterval(() => {
-        if (this.destroyed || this.role !== 'hub') return;
-        const now = Date.now();
-        let removed = false;
-        this.members.forEach((m, key) => {
-          if (!m.conn.open || now - m.lastSeen > STALE_PEER_MS) {
-            try {
-              m.conn.close();
-            } catch {
-              // Ignore
-            }
-            this.members.delete(key);
-            removed = true;
-          }
-        });
-        if (removed) this.broadcastPresenceFromHub();
+        if (this.destroyed || this.peer !== peer) return;
+        this.cleanupStaleLinks();
+        this.broadcastAnnounce();
+        this.probeOtherSlots();
       }, HEARTBEAT_MS);
     });
 
     peer.on('connection', (conn) => {
-      if (this.destroyed || this.peer !== peer || this.role !== 'hub') {
+      if (this.destroyed || this.peer !== peer) {
         try {
           conn.close();
         } catch {
@@ -240,88 +180,33 @@ class SingleNetworkLobby {
         }
         return;
       }
-
-      conn.on('data', (raw) => {
-        if (!raw || typeof raw !== 'object') return;
-        const msg = raw as WireMessage;
-
-        if (msg.type === 'announce') {
-          const roomId = sanitizeRoomId(msg.roomId);
-          const id = typeof msg.id === 'string' && msg.id.length >= 6 ? msg.id.slice(0, 64) : conn.peer;
-          if (!roomId) return;
-          // Remove any stale record for the same roomId (e.g. tab reloaded)
-          this.members.forEach((existing, key) => {
-            if (key !== id && existing.peer.roomId === roomId) {
-              this.members.delete(key);
-            }
-          });
-          this.members.set(id, {
-            conn,
-            lastSeen: Date.now(),
-            peer: {
-              id,
-              roomId,
-              deviceName: sanitizeName(msg.deviceName),
-              deviceType: sanitizeType(msg.deviceType),
-              isAvailable: msg.isAvailable !== false,
-            },
-          });
-          this.broadcastPresenceFromHub();
-          return;
-        }
-
-        if (msg.type === 'pair:request' && typeof msg.targetId === 'string') {
-          const self = this.getProfile();
-          const senderEntry = Array.from(this.members.values()).find((m) => m.conn === conn);
-          if (!senderEntry) return;
-
-          const payload: IncomingPairRequest = {
-            fromId: senderEntry.peer.id,
-            fromName: senderEntry.peer.deviceName,
-            fromType: senderEntry.peer.deviceType,
-            roomId: senderEntry.peer.roomId,
-          };
-
-          if (msg.targetId === self.selfId) {
-            this.onPairRequest(payload);
-            return;
-          }
-
-          const target = this.members.get(msg.targetId);
-          if (target && target.conn.open) {
-            try {
-              target.conn.send({ type: 'pair:request', ...payload });
-            } catch {
-              // Ignore
-            }
-          }
-        }
-      });
-
-      const handleDisconnect = () => {
-        let changed = false;
-        this.members.forEach((m, key) => {
-          if (m.conn === conn) {
-            this.members.delete(key);
-            changed = true;
-          }
-        });
-        if (changed) this.broadcastPresenceFromHub();
-      };
-
-      conn.on('close', handleDisconnect);
-      conn.on('error', handleDisconnect);
+      this.attachConnection(conn, 'in');
     });
 
     peer.on('error', (err) => {
       if (this.destroyed || this.peer !== peer) return;
-      if (err.type === 'unavailable-id') {
-        // Another device on the same Wi-Fi is already the lobby hub — join it!
-        this.joinExistingHub();
+
+      if (err.type === 'unavailable-id' && !useRandomId) {
+        // Slot occupied (or temporarily held after refresh) -> immediately try next slot
+        this.claimNextSlot(slotIndex + 1);
         return;
       }
+
+      if (err.type === 'peer-unavailable') {
+        // Extract target slot ID if present so we don't keep marking it as connecting
+        const msg = String(err.message || '');
+        this.connectingSlots.forEach((slotPeerId) => {
+          if (msg.includes(slotPeerId)) {
+            this.connectingSlots.delete(slotPeerId);
+          }
+        });
+        return;
+      }
+
       if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
-        this.scheduleReelect();
+        if (!this.isReady) {
+          this.onState(this.baseLobbyId, false);
+        }
       }
     });
 
@@ -330,111 +215,188 @@ class SingleNetworkLobby {
       try {
         peer.reconnect();
       } catch {
-        this.scheduleReelect();
+        // Ignore
       }
     });
   }
 
-  private joinExistingHub(): void {
-    if (this.destroyed) return;
-    this.disposePeer();
+  private probeOtherSlots(): void {
+    const peer = this.peer;
+    if (!peer || !peer.open || this.destroyed) return;
 
-    let peer: Peer;
-    try {
-      peer = new Peer({
-        debug: 0,
-        config: { iceServers: ICE_SERVERS },
-      });
-    } catch {
-      this.scheduleReelect(1200);
-      return;
-    }
+    for (let i = 0; i < SLOT_COUNT; i += 1) {
+      if (i === this.mySlotIndex) continue;
+      const targetId = slotIdFor(this.baseLobbyId, i);
+      if (this.links.has(targetId) || this.connectingSlots.has(targetId)) continue;
 
-    this.peer = peer;
+      this.connectingSlots.add(targetId);
+      let conn: DataConnection;
+      try {
+        conn = peer.connect(targetId, {
+          reliable: true,
+          serialization: 'json',
+        });
+      } catch {
+        this.connectingSlots.delete(targetId);
+        continue;
+      }
 
-    peer.on('open', () => {
-      if (this.destroyed || this.peer !== peer) return;
-      const conn = peer.connect(this.lobbyId, {
-        reliable: true,
-        serialization: 'json',
-      });
-      this.hostConn = conn;
-
-      const openTimeout = setTimeout(() => {
-        if (!conn.open && this.hostConn === conn && !this.destroyed) {
-          this.scheduleReelect(400);
+      const timeout = setTimeout(() => {
+        if (!conn.open && this.connectingSlots.has(targetId)) {
+          this.connectingSlots.delete(targetId);
+          try {
+            conn.close();
+          } catch {
+            // Ignore
+          }
         }
-      }, 6000);
+      }, 5000);
 
       conn.on('open', () => {
-        clearTimeout(openTimeout);
-        if (this.destroyed || this.hostConn !== conn) return;
-        this.role = 'member';
-        this.retries = 0;
-        this.onState(this.lobbyId, true);
-        this.sendMemberAnnounce();
-
-        this.heartbeatTimer = setInterval(() => {
-          if (!this.destroyed && this.role === 'member') {
-            this.sendMemberAnnounce();
-          }
-        }, HEARTBEAT_MS);
+        clearTimeout(timeout);
+        this.connectingSlots.delete(targetId);
+      });
+      conn.on('close', () => {
+        clearTimeout(timeout);
+        this.connectingSlots.delete(targetId);
+      });
+      conn.on('error', () => {
+        clearTimeout(timeout);
+        this.connectingSlots.delete(targetId);
       });
 
-      conn.on('data', (raw) => {
-        if (!raw || typeof raw !== 'object') return;
-        const msg = raw as WireMessage;
-
-        if (msg.type === 'presence:list' && Array.isArray(msg.peers)) {
-          const self = this.getProfile();
-          const filtered = msg.peers.filter(
-            (p) => p && typeof p.roomId === 'string' && p.roomId !== self.roomId
-          );
-          this.onPeers(this.lobbyId, filtered);
-          return;
-        }
-
-        if (msg.type === 'pair:request' && typeof msg.roomId === 'string') {
-          this.onPairRequest({
-            fromId: String(msg.fromId || ''),
-            fromName: sanitizeName(msg.fromName),
-            fromType: sanitizeType(msg.fromType),
-            roomId: sanitizeRoomId(msg.roomId),
-          });
-        }
-      });
-
-      const handleHubDrop = () => {
-        clearTimeout(openTimeout);
-        if (this.destroyed || this.hostConn !== conn) return;
-        this.hostConn = null;
-        this.onPeers(this.lobbyId, []);
-        this.scheduleReelect();
-      };
-
-      conn.on('close', handleHubDrop);
-      conn.on('error', handleHubDrop);
-    });
-
-    peer.on('error', (err) => {
-      if (this.destroyed || this.peer !== peer) return;
-      if (err.type === 'peer-unavailable') {
-        // Hub just left before we connected — step up as the new hub!
-        this.scheduleReelect(250 + Math.floor(Math.random() * 450));
-        return;
-      }
-      if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
-        this.scheduleReelect();
-      }
-    });
+      this.attachConnection(conn, 'out', targetId);
+    }
   }
 
-  private sendMemberAnnounce(): void {
-    if (this.role !== 'member' || !this.hostConn?.open) return;
+  private attachConnection(conn: DataConnection, direction: 'in' | 'out', slotPeerId?: string): void {
+    const remotePeerId = slotPeerId || conn.peer;
+
+    const existing = this.links.get(remotePeerId);
+    if (existing && existing.conn !== conn && existing.conn.open) {
+      // Keep already-open link to avoid ping-pong duplicate connections between two slots
+      if (direction === 'in') {
+        try {
+          conn.close();
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+    }
+
+    const link: ConnectedLink = {
+      conn,
+      direction,
+      slotPeerId,
+      relayedPeers: [],
+      lastSeen: Date.now(),
+    };
+    this.links.set(remotePeerId, link);
+
+    const onOpen = () => {
+      if (this.destroyed || this.links.get(remotePeerId) !== link) return;
+      link.lastSeen = Date.now();
+      this.sendAnnounceTo(link);
+      this.sendRelayListTo(link);
+    };
+
+    if (conn.open) {
+      onOpen();
+    } else {
+      conn.on('open', onOpen);
+    }
+
+    conn.on('data', (raw) => {
+      if (this.destroyed || !raw || typeof raw !== 'object') return;
+      link.lastSeen = Date.now();
+      const msg = raw as WireMessage;
+
+      if (msg.type === 'announce') {
+        const roomId = sanitizeRoomId(msg.roomId);
+        if (!roomId) return;
+        const self = this.getProfile();
+        if (roomId === self.roomId) return;
+        const id =
+          typeof msg.id === 'string' && msg.id.length >= 6 ? msg.id.slice(0, 64) : remotePeerId;
+        link.peerInfo = {
+          id,
+          roomId,
+          deviceName: sanitizeName(msg.deviceName),
+          deviceType: sanitizeType(msg.deviceType),
+          isAvailable: msg.isAvailable !== false,
+        };
+        this.emitMergedPeers();
+        // Forward updated peer list to other connected links (gossip relay for full-mesh visibility)
+        this.broadcastRelayLists();
+        return;
+      }
+
+      if (msg.type === 'relay:list' && Array.isArray(msg.peers)) {
+        const self = this.getProfile();
+        link.relayedPeers = msg.peers
+          .map((p): LanPeer | null => {
+            if (!p || typeof p !== 'object') return null;
+            const roomId = sanitizeRoomId(p.roomId);
+            if (!roomId || roomId === self.roomId) return null;
+            return {
+              id: typeof p.id === 'string' && p.id.length >= 6 ? p.id.slice(0, 64) : roomId,
+              roomId,
+              deviceName: sanitizeName(p.deviceName),
+              deviceType: sanitizeType(p.deviceType),
+              isAvailable: p.isAvailable !== false,
+            };
+          })
+          .filter((p): p is LanPeer => p !== null);
+        this.emitMergedPeers();
+        return;
+      }
+
+      if (msg.type === 'pair:request' && typeof msg.targetId === 'string') {
+        const self = this.getProfile();
+        const sender = link.peerInfo;
+        const payload: IncomingPairRequest = {
+          fromId: sender?.id || String(msg.fromId || ''),
+          fromName: sender?.deviceName || sanitizeName(msg.fromName),
+          fromType: sender?.deviceType || sanitizeType(msg.fromType),
+          roomId: sender?.roomId || sanitizeRoomId(msg.roomId),
+        };
+        if (!payload.roomId) return;
+        if (msg.targetId === self.selfId) {
+          this.onPairRequest(payload);
+          return;
+        }
+        // Relay to target link if we hold it directly
+        this.links.forEach((other) => {
+          if (other !== link && other.conn.open && other.peerInfo?.id === msg.targetId) {
+            try {
+              other.conn.send({ type: 'pair:request', targetId: msg.targetId, ...payload });
+            } catch {
+              // Ignore
+            }
+          }
+        });
+      }
+    });
+
+    const handleDrop = () => {
+      if (this.links.get(remotePeerId) === link) {
+        this.links.delete(remotePeerId);
+        this.emitMergedPeers();
+        this.broadcastRelayLists();
+      }
+    };
+
+    conn.on('close', handleDrop);
+    conn.on('error', handleDrop);
+  }
+
+  private sendAnnounceTo(link: ConnectedLink): void {
+    if (!link.conn.open) return;
     const self = this.getProfile();
     if (!self.roomId) return;
     try {
-      this.hostConn.send({
+      link.conn.send({
         type: 'announce',
         id: self.selfId,
         roomId: self.roomId,
@@ -447,59 +409,141 @@ class SingleNetworkLobby {
     }
   }
 
-  notifyProfileChange(): void {
-    if (this.role === 'hub') {
-      this.broadcastPresenceFromHub();
-    } else if (this.role === 'member') {
-      this.sendMemberAnnounce();
+  private sendRelayListTo(targetLink: ConnectedLink): void {
+    if (!targetLink.conn.open) return;
+    const peers: LanPeer[] = [];
+    const seenRooms = new Set<string>();
+    const targetRoom = targetLink.peerInfo?.roomId || '';
+    const selfRoom = this.getProfile().roomId;
+
+    this.links.forEach((other) => {
+      if (other === targetLink || !other.conn.open || !other.peerInfo) return;
+      const r = other.peerInfo.roomId;
+      if (!r || r === targetRoom || r === selfRoom || seenRooms.has(r)) return;
+      seenRooms.add(r);
+      peers.push(other.peerInfo);
+    });
+
+    try {
+      targetLink.conn.send({ type: 'relay:list', peers });
+    } catch {
+      // Ignore
     }
+  }
+
+  private broadcastAnnounce(): void {
+    this.links.forEach((link) => {
+      if (link.conn.open) this.sendAnnounceTo(link);
+    });
+  }
+
+  private broadcastRelayLists(): void {
+    this.links.forEach((link) => {
+      if (link.conn.open) this.sendRelayListTo(link);
+    });
+  }
+
+  private cleanupStaleLinks(): void {
+    const now = Date.now();
+    let changed = false;
+    this.links.forEach((link, key) => {
+      if (!link.conn.open && now - link.lastSeen > 8000) {
+        this.links.delete(key);
+        changed = true;
+      } else if (now - link.lastSeen > STALE_PEER_MS) {
+        try {
+          link.conn.close();
+        } catch {
+          // Ignore
+        }
+        this.links.delete(key);
+        changed = true;
+      }
+    });
+    if (changed) {
+      this.emitMergedPeers();
+      this.broadcastRelayLists();
+    }
+  }
+
+  private emitMergedPeers(): void {
+    const selfRoom = this.getProfile().roomId;
+    const merged: LanPeer[] = [];
+    const seenRooms = new Set<string>();
+
+    const add = (peer?: LanPeer) => {
+      if (!peer || !peer.roomId || peer.roomId === selfRoom || seenRooms.has(peer.roomId)) return;
+      seenRooms.add(peer.roomId);
+      merged.push(peer);
+    };
+
+    // Direct peers take priority over relayed peers
+    this.links.forEach((link) => add(link.peerInfo));
+    this.links.forEach((link) => {
+      for (const rp of link.relayedPeers) add(rp);
+    });
+
+    this.onPeers(this.baseLobbyId, merged);
+  }
+
+  notifyProfileChange(): void {
+    this.broadcastAnnounce();
+    this.emitMergedPeers();
+  }
+
+  hasTarget(targetId: string): boolean {
+    let found = false;
+    this.links.forEach((link) => {
+      if (!link.conn.open) return;
+      if (link.peerInfo?.id === targetId || link.relayedPeers.some((p) => p.id === targetId)) {
+        found = true;
+      }
+    });
+    return found;
   }
 
   sendPairRequest(targetId: string): boolean {
-    if (this.role === 'hub') {
-      const target = this.members.get(targetId);
-      if (!target || !target.conn.open) return false;
-      const self = this.getProfile();
-      try {
-        target.conn.send({
-          type: 'pair:request',
-          fromId: self.selfId,
-          fromName: self.deviceName,
-          fromType: self.deviceType,
-          roomId: self.roomId,
-        });
-        return true;
-      } catch {
-        return false;
+    const self = this.getProfile();
+    const payload = {
+      type: 'pair:request',
+      targetId,
+      fromId: self.selfId,
+      fromName: self.deviceName,
+      fromType: self.deviceType,
+      roomId: self.roomId,
+    };
+
+    let sent = false;
+    this.links.forEach((link) => {
+      if (!link.conn.open) return;
+      const matchesDirect = link.peerInfo?.id === targetId;
+      const matchesRelayed = link.relayedPeers.some((p) => p.id === targetId);
+      if (matchesDirect || matchesRelayed) {
+        try {
+          link.conn.send(payload);
+          sent = true;
+        } catch {
+          // Ignore
+        }
       }
-    }
-
-    if (this.role === 'member' && this.hostConn?.open) {
-      try {
-        this.hostConn.send({ type: 'pair:request', targetId });
-        return true;
-      } catch {
-        return false;
-      }
-    }
-
-    return false;
-  }
-
-  hasMember(targetId: string): boolean {
-    if (this.role === 'hub') return this.members.has(targetId);
-    return this.role === 'member' && Boolean(this.hostConn?.open);
+    });
+    return sent;
   }
 
   reconnect(): void {
     if (this.destroyed) return;
-    this.retries = 0;
-    if (this.role === 'hub') {
-      this.broadcastPresenceFromHub();
-    } else if (this.role === 'member' && this.hostConn?.open) {
-      this.sendMemberAnnounce();
+    if (this.peer && this.peer.open) {
+      this.broadcastAnnounce();
+      this.probeOtherSlots();
+      this.broadcastRelayLists();
+    } else if (this.peer && this.peer.disconnected) {
+      try {
+        this.peer.reconnect();
+      } catch {
+        this.claimNextSlot(0);
+      }
     } else {
-      this.tryBecomeHub();
+      this.claimNextSlot(0);
     }
   }
 
@@ -510,9 +554,9 @@ class SingleNetworkLobby {
 }
 
 /**
- * Serverless PeerJS-based Wi-Fi/LAN lobby manager.
- * Works identically on static hosts (ais-pre, GitHub Pages, Firebase Hosting, PWA) without server.ts.
- * Raw IP addresses are hashed client-side with SHA-256 before forming lobby IDs.
+ * Serverless PeerJS 4-slot mesh Wi-Fi/LAN discovery manager.
+ * Works on static hosts (ais-pre, GitHub Pages, Firebase Hosting, PWA) without requiring server.ts.
+ * Raw IP addresses are SHA-256 hashed client-side before forming lobby slot IDs.
  */
 export class P2pLanLobby {
   private readonly getProfile: () => LobbyProfile;
@@ -537,16 +581,16 @@ export class P2pLanLobby {
     }
 
     for (const hash of uniqueHashes) {
-      const lobbyId = `${LOBBY_PREFIX}${hash}`;
-      this.readyByLobby.set(lobbyId, false);
+      const baseLobbyId = `${LOBBY_PREFIX}${hash}`;
+      this.readyByLobby.set(baseLobbyId, false);
       const lobby = new SingleNetworkLobby(
-        lobbyId,
+        baseLobbyId,
         this.getProfile,
         (id, peers) => this.handlePeers(id, peers),
         (req) => this.callbacks.onPairRequest(req),
         (id, ready) => this.handleState(id, ready)
       );
-      this.lobbies.set(lobbyId, lobby);
+      this.lobbies.set(baseLobbyId, lobby);
     }
   }
 
@@ -584,8 +628,8 @@ export class P2pLanLobby {
   sendPairRequest(targetId: string): boolean {
     let sent = false;
     this.lobbies.forEach((lobby) => {
-      if (lobby.hasMember(targetId)) {
-        if (lobby.sendPairRequest(targetId)) sent = true;
+      if (lobby.hasTarget(targetId) && lobby.sendPairRequest(targetId)) {
+        sent = true;
       }
     });
     return sent;

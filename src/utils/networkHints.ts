@@ -1,6 +1,7 @@
 const STUN_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
 const IP_CANDIDATE_REGEX =
@@ -151,9 +152,10 @@ async function fetchPublicIpToken(url: string, timeoutMs: number): Promise<strin
       signal: controller.signal,
     });
     if (!res.ok) return null;
-    const data = (await res.json()) as { ip?: unknown };
-    if (typeof data.ip !== 'string') return null;
-    return toMatchingToken(data.ip);
+    const data = (await res.json()) as { ip?: unknown; ipString?: unknown };
+    const rawIp = typeof data.ip === 'string' ? data.ip : typeof data.ipString === 'string' ? data.ipString : '';
+    if (!rawIp) return null;
+    return toMatchingToken(rawIp);
   } catch {
     return null;
   } finally {
@@ -162,15 +164,16 @@ async function fetchPublicIpToken(url: string, timeoutMs: number): Promise<strin
 }
 
 /**
- * Gathers public IPv4/IPv6 network tokens using WebRTC STUN plus HTTPS ipify fallback
+ * Gathers public IPv4/IPv6 network tokens using WebRTC STUN plus HTTPS ipify/bigdatacloud fallbacks
  * so dual-stack devices (PC on IPv4, phone on IPv6) on the same Wi-Fi always share a key,
  * even when STUN UDP or adblockers interfere with one method.
  */
-export async function gatherNetworkHintsWithFallback(timeoutMs = 2200): Promise<string[]> {
-  const [stunRes, v4Res, v6Res] = await Promise.allSettled([
-    gatherNetworkHints(Math.min(timeoutMs, 1600)),
+export async function gatherNetworkHintsWithFallback(timeoutMs = 2400): Promise<string[]> {
+  const [stunRes, v4Res, v6Res, bdcRes] = await Promise.allSettled([
+    gatherNetworkHints(Math.min(timeoutMs, 1700)),
     fetchPublicIpToken('https://api.ipify.org?format=json', timeoutMs),
     fetchPublicIpToken('https://api6.ipify.org?format=json', timeoutMs),
+    fetchPublicIpToken('https://api.bigdatacloud.net/data/client-ip', timeoutMs),
   ]);
 
   const v4Tokens = new Set<string>();
@@ -187,6 +190,7 @@ export async function gatherNetworkHintsWithFallback(timeoutMs = 2200): Promise<
   }
   if (v4Res.status === 'fulfilled') add(v4Res.value);
   if (v6Res.status === 'fulfilled') add(v6Res.value);
+  if (bdcRes.status === 'fulfilled') add(bdcRes.value);
 
   // Put IPv4 tokens first so NATed Wi-Fi devices prioritize the shared router IPv4 lobby
   return [...Array.from(v4Tokens).sort(), ...Array.from(v6Tokens).sort()].slice(0, 4);

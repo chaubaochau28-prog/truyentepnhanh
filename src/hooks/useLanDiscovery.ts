@@ -29,6 +29,7 @@ export function useLanDiscovery({
   const [p2pStatus, setP2pStatus] = useState<DiscoveryStatus>('connecting');
   const [serverPeers, setServerPeers] = useState<LanPeer[]>([]);
   const [p2pPeers, setP2pPeers] = useState<LanPeer[]>([]);
+  const [networkCodes, setNetworkCodes] = useState<string[]>([]);
   const [deviceName, setDeviceNameState] = useState<string>(() => {
     try {
       const saved = localStorage.getItem(DEVICE_NAME_STORAGE_KEY);
@@ -315,6 +316,7 @@ export function useLanDiscovery({
 
       const hashes = await Promise.all(tokens.map((t) => hashNetworkToken(t)));
       if (unmountedRef.current) return;
+      setNetworkCodes(hashes.slice(0, 2).map((h) => h.slice(0, 4).toUpperCase()));
 
       lobbyRef.current?.destroy();
       setP2pStatus('connecting');
@@ -516,6 +518,7 @@ export function useLanDiscovery({
     status,
     transport,
     nearbyDevices,
+    networkCodes,
     deviceName,
     setDeviceName,
     refresh,
