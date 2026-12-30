@@ -1,0 +1,150 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable primitives
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    // Validation blueprint: UserProfile
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.displayName is string
+        && data.displayName.size() <= 100
+        && data.photoURL is string
+        && data.photoURL.size() <= 500
+        && (data.photoURL == '' || data.photoURL.matches('^https://.*'))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation blueprint: TransferRecord
+    function isValidTransferRecord(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'fileName',
+          'direction',
+          'size',
+          'mimeType',
+          'isZip',
+          'fileCount',
+          'roomId',
+          'peerDeviceName',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'fileName',
+          'direction',
+          'size',
+          'mimeType',
+          'isZip',
+          'fileCount',
+          'roomId',
+          'peerDeviceName',
+          'createdAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.fileName is string
+        && data.fileName.size() >= 1
+        && data.fileName.size() <= 255
+        && data.direction is string
+        && (data.direction == 'send' || data.direction == 'receive')
+        && data.size is int
+        && data.size >= 0
+        && data.size <= 1099511627776
+        && data.mimeType is string
+        && data.mimeType.size() <= 120
+        && data.isZip is bool
+        && data.fileCount is int
+        && data.fileCount >= 1
+        && data.fileCount <= 100000
+        && data.roomId is string
+        && data.roomId.size() <= 12
+        && (data.roomId == '' || data.roomId.matches('^[A-Z0-9]+$'))
+        && data.peerDeviceName is string
+        && data.peerDeviceName.size() <= 100
+        && data.createdAt is timestamp;
+    }
+
+    // Private user profile root document
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+
+      // Immutable transfer metadata history subcollection
+      match /transfers/{transferId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(transferId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow list: if isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(transferId)
+          && isValidTransferRecord(incoming(), userId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if false;
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(transferId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+    }
+  }
+}

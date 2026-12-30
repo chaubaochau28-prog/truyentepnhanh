@@ -1,0 +1,117 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Minimal profile record for users who optionally sign in with Google to save transfer history.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID owning this profile."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Google account display name."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional HTTPS avatar URL from Google profile."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": ["ownerId", "displayName", "photoURL", "createdAt", "updatedAt"]
+    },
+    "TransferRecord": {
+      "title": "TransferRecord",
+      "description": "Metadata-only record of a completed P2P file or zipped folder transfer.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID owning this transfer record."
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Name of the transferred file or generated ZIP archive."
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["send", "receive"],
+          "description": "Whether the signed-in user sent or received the file."
+        },
+        "size": {
+          "type": "integer",
+          "description": "Total file size in bytes (non-negative integer)."
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "MIME type of the transferred file."
+        },
+        "isZip": {
+          "type": "boolean",
+          "description": "Whether the transfer was an automatically packed ZIP folder/batch."
+        },
+        "fileCount": {
+          "type": "integer",
+          "description": "Number of files contained inside the transfer (1 for loose files)."
+        },
+        "roomId": {
+          "type": "string",
+          "maxLength": 12,
+          "pattern": "^[A-Z0-9]+$",
+          "description": "Short P2P room code used for the transfer."
+        },
+        "peerDeviceName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Detected device label of the peer (e.g., iPhone, Máy tính Windows)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp recording when the transfer completed."
+        }
+      },
+      "required": [
+        "ownerId",
+        "fileName",
+        "direction",
+        "size",
+        "mimeType",
+        "isZip",
+        "fileCount",
+        "roomId",
+        "peerDeviceName",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile root document; strictly owner-accessible."
+    },
+    "/users/{userId}/transfers/{transferId}": {
+      "schema": { "$ref": "#/entities/TransferRecord" },
+      "description": "User's private immutable transfer metadata history subcollection."
+    }
+  }
+}

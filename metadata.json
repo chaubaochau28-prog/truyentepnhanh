@@ -1,0 +1,6 @@
+{
+  "name": "Truyền File thư mục nội bộ",
+  "description": "Ứng dụng truyền file, thư mục và tin nhắn trực tiếp P2P qua trình duyệt bằng WebRTC, mã QR và tự động đóng gói ZIP không nén.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
