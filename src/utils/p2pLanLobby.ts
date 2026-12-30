@@ -8,9 +8,9 @@ const ICE_SERVERS: RTCIceServer[] = [
 ];
 
 const LOBBY_PREFIX = 'TFNB-LAN-';
-const SLOT_COUNT = 4; // Redundant 4-slot mesh eliminates the 60s dead-hub outage after refresh/sleep
-const HEARTBEAT_MS = 12000;
-const STALE_PEER_MS = 40000;
+const SLOT_COUNT = 4; // Redundant 4-slot DAG mesh eliminates dead-hub outages and simultaneous-open races
+const HEARTBEAT_MS = 8000;
+const STALE_PEER_MS = 35000;
 
 interface LobbyProfile {
   selfId: string;
@@ -26,6 +26,7 @@ interface ConnectedLink {
   slotPeerId?: string;
   peerInfo?: LanPeer;
   relayedPeers: LanPeer[];
+  repliedWithAnnounce: boolean;
   lastSeen: number;
 }
 
@@ -193,11 +194,15 @@ class SingleNetworkLobby {
       }
 
       if (err.type === 'peer-unavailable') {
-        // Extract target slot ID if present so we don't keep marking it as connecting
+        // Clear both connectingSlots and links so the next heartbeat re-probes cleanly
         const msg = String(err.message || '');
         this.connectingSlots.forEach((slotPeerId) => {
           if (msg.includes(slotPeerId)) {
             this.connectingSlots.delete(slotPeerId);
+            const pending = this.links.get(slotPeerId);
+            if (pending && !pending.conn.open) {
+              this.links.delete(slotPeerId);
+            }
           }
         });
         return;
@@ -224,8 +229,11 @@ class SingleNetworkLobby {
     const peer = this.peer;
     if (!peer || !peer.open || this.destroyed) return;
 
-    for (let i = 0; i < SLOT_COUNT; i += 1) {
-      if (i === this.mySlotIndex) continue;
+    // Deterministic DAG: each slot ONLY initiates to lower-index slots (random peers initiate to all slots).
+    // This makes simultaneous-open duplicate connection deadlocks mathematically impossible.
+    const maxTarget = this.mySlotIndex === null ? SLOT_COUNT : this.mySlotIndex;
+
+    for (let i = 0; i < maxTarget; i += 1) {
       const targetId = slotIdFor(this.baseLobbyId, i);
       if (this.links.has(targetId) || this.connectingSlots.has(targetId)) continue;
 
@@ -244,13 +252,17 @@ class SingleNetworkLobby {
       const timeout = setTimeout(() => {
         if (!conn.open && this.connectingSlots.has(targetId)) {
           this.connectingSlots.delete(targetId);
+          const current = this.links.get(targetId);
+          if (current && current.conn === conn) {
+            this.links.delete(targetId);
+          }
           try {
             conn.close();
           } catch {
             // Ignore
           }
         }
-      }, 5000);
+      }, 6000);
 
       conn.on('open', () => {
         clearTimeout(timeout);
@@ -273,15 +285,11 @@ class SingleNetworkLobby {
     const remotePeerId = slotPeerId || conn.peer;
 
     const existing = this.links.get(remotePeerId);
-    if (existing && existing.conn !== conn && existing.conn.open) {
-      // Keep already-open link to avoid ping-pong duplicate connections between two slots
-      if (direction === 'in') {
-        try {
-          conn.close();
-        } catch {
-          // Ignore
-        }
-        return;
+    if (existing && existing.conn !== conn) {
+      try {
+        existing.conn.close();
+      } catch {
+        // Ignore
       }
     }
 
@@ -290,6 +298,7 @@ class SingleNetworkLobby {
       direction,
       slotPeerId,
       relayedPeers: [],
+      repliedWithAnnounce: false,
       lastSeen: Date.now(),
     };
     this.links.set(remotePeerId, link);
@@ -326,6 +335,11 @@ class SingleNetworkLobby {
           deviceType: sanitizeType(msg.deviceType),
           isAvailable: msg.isAvailable !== false,
         };
+        // Double-handshake guarantee: immediately reply with our own announce on first sight
+        if (!link.repliedWithAnnounce && link.conn.open) {
+          link.repliedWithAnnounce = true;
+          this.sendAnnounceTo(link);
+        }
         this.emitMergedPeers();
         // Forward updated peer list to other connected links (gossip relay for full-mesh visibility)
         this.broadcastRelayLists();
