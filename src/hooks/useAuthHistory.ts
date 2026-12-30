@@ -24,6 +24,7 @@ export function useAuthHistory({ onNotify }: UseAuthHistoryOptions) {
 
   const userRef = useRef<User | null>(null);
   const profileReadyUidRef = useRef<string | null>(null);
+  const isSigningInRef = useRef(false);
   const onNotifyRef = useRef(onNotify);
 
   useEffect(() => {
@@ -71,21 +72,70 @@ export function useAuthHistory({ onNotify }: UseAuthHistoryOptions) {
   }, [loadHistoryForUser]);
 
   const signInWithGoogle = useCallback(async () => {
+    if (isSigningInRef.current) return;
+    isSigningInRef.current = true;
     setIsSigningIn(true);
+
     try {
+      // Call signInWithPopup immediately inside the user click gesture (no preceding await)
       await signInWithPopup(auth, googleProvider);
       onNotifyRef.current('Đăng nhập Google thành công — lịch sử tệp sẽ được tự động lưu.', 'success');
     } catch (err) {
-      const code = (err as { code?: string })?.code;
+      const code = (err as { code?: string })?.code || 'unknown';
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      console.error('Google Sign-In failed:', code, rawMessage);
+
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         return;
       }
+
       if (code === 'auth/popup-blocked') {
-        onNotifyRef.current('Trình duyệt đang chặn cửa sổ đăng nhập Google. Vui lòng cho phép pop-up.', 'error');
+        onNotifyRef.current(
+          'Trình duyệt đang chặn cửa sổ đăng nhập Google. Vui lòng bật cho phép pop-up rồi thử lại.',
+          'error'
+        );
         return;
       }
-      onNotifyRef.current('Không thể đăng nhập bằng Google. Vui lòng thử lại.', 'error');
+
+      if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        onNotifyRef.current(
+          `Tên miền "${host}" chưa được cấp phép trong Firebase Auth (Authorized domains).`,
+          'error'
+        );
+        return;
+      }
+
+      if (code === 'auth/operation-not-allowed') {
+        onNotifyRef.current(
+          'Đăng nhập bằng Google chưa được bật trong Firebase Console.',
+          'error'
+        );
+        return;
+      }
+
+      if (code === 'auth/network-request-failed') {
+        onNotifyRef.current(
+          'Lỗi mạng khi kết nối dịch vụ đăng nhập Google. Kiểm tra kết nối Internet.',
+          'error'
+        );
+        return;
+      }
+
+      if (code === 'auth/web-storage-unsupported') {
+        onNotifyRef.current(
+          'Trình duyệt đang chặn bộ nhớ phiên/cookie. Hãy mở ứng dụng ngoài cửa sổ ẩn danh hoặc cho phép cookie.',
+          'error'
+        );
+        return;
+      }
+
+      onNotifyRef.current(
+        `Không thể đăng nhập Google (mã lỗi: ${code}). Vui lòng mở trực tiếp trên tab trình duyệt mới hoặc thử lại.`,
+        'error'
+      );
     } finally {
+      isSigningInRef.current = false;
       setIsSigningIn(false);
     }
   }, []);

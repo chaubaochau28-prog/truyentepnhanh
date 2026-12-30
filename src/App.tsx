@@ -82,9 +82,10 @@ export default function App() {
     const id = Date.now();
     setToast({ id, message, tone });
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    const duration = tone === 'error' ? 7500 : 3200;
     toastTimerRef.current = setTimeout(() => {
       setToast((prev) => (prev && prev.id === id ? null : prev));
-    }, 3200);
+    }, duration);
   }, []);
 
   useEffect(() => {
@@ -422,7 +423,7 @@ export default function App() {
             {toast.tone === 'info' && (
               <Info className="w-4 h-4 text-[#0F62FE] dark:text-[#4589FF] shrink-0" />
             )}
-            <span className="flex-1 truncate">{toast.message}</span>
+            <span className="flex-1 break-words leading-snug">{toast.message}</span>
             <button
               type="button"
               onClick={() => setToast(null)}

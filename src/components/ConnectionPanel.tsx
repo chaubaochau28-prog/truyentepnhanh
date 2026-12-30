@@ -149,14 +149,14 @@ export function ConnectionPanel({
         <>
           {/* QR Code Surface (always crisp white for reliable phone camera scan) */}
           <div className="flex flex-col items-center gap-4 py-1">
-            <div className="p-4 rounded-2xl bg-white border border-slate-200 shadow-xs flex items-center justify-center min-h-[208px] min-w-[208px]">
+            <div className="p-2.5 rounded-2xl bg-white border border-slate-200 shadow-xs flex items-center justify-center min-h-[212px] min-w-[212px]">
               {shareUrl && isHostMode ? (
                 <QRCodeSVG
                   value={shareUrl}
-                  size={176}
-                  level="M"
-                  includeMargin={false}
-                  fgColor="#111827"
+                  size={192}
+                  level="L"
+                  includeMargin={true}
+                  fgColor="#000000"
                   bgColor="#FFFFFF"
                 />
               ) : (
