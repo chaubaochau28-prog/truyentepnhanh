@@ -418,8 +418,23 @@ async function startServer() {
 
   const server = http.createServer(app);
 
-  // WebSocket server for instant push discovery
-  const wss = new WebSocketServer({ server, path: '/ws/discovery', maxPayload: 16 * 1024 });
+  // WebSocket server for instant push discovery (noServer avoids aborting unrelated HTTP upgrades)
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
+
+  server.on('upgrade', (req, socket, head) => {
+    let pathname = '';
+    try {
+      pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+    } catch {
+      return;
+    }
+    if (pathname !== '/ws/discovery') {
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+  });
 
   wss.on('connection', (ws, req) => {
     if (peersById.size >= MAX_TOTAL_PEERS) {
@@ -550,7 +565,14 @@ async function startServer() {
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: {
+          server,
+          path: '/__vite_hmr',
+        },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
