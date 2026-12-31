@@ -156,6 +156,7 @@ export default function App() {
     togglePairedAutoAccept,
     removePaired,
     reconnectPeerNow,
+    notifyPairedPeerSighting,
     connectToRoom,
     disconnectCurrent,
     regenerateRoom,
@@ -188,11 +189,24 @@ export default function App() {
     sendPairRequest,
   } = useLanDiscovery({
     roomId: lanRoomId,
+    canonicalDeviceId: identity.deviceId,
     isConnected,
     onIncomingPairRequest: (req) => {
       setIncomingRequest(req);
     },
   });
+
+  // Immediately reconnect remembered devices (PC <-> iPhone) using their live reachable transportId
+  // the instant they are spotted on the same Wi-Fi/LAN.
+  useEffect(() => {
+    for (const peer of nearbyDevices) {
+      const canonicalId = peer.deviceId || peer.roomId;
+      const liveTransportId = peer.transportId || peer.roomId;
+      if (canonicalId) {
+        notifyPairedPeerSighting(canonicalId, liveTransportId);
+      }
+    }
+  }, [nearbyDevices, notifyPairedPeerSighting]);
 
   // Keep identity deviceName and LAN discovery name in sync
   const handleUpdateDeviceName = useCallback(
@@ -205,17 +219,21 @@ export default function App() {
 
   const handleSelectLanPeer = useCallback(
     (peer: LanPeer) => {
-      if (isConnected && peer.roomId === lanRoomId) return;
+      const canonicalId = peer.deviceId || peer.roomId;
+      const liveTransportId = peer.transportId || peer.roomId;
+      if (onlinePeerIds.includes(canonicalId)) return;
       notify(`Đang kết nối tới ${peer.deviceName}...`, 'info');
       sendPairRequest(peer.id);
-      connectToRoom(peer.roomId);
+      connectToRoom(liveTransportId, canonicalId);
     },
-    [connectToRoom, isConnected, lanRoomId, notify, sendPairRequest]
+    [connectToRoom, notify, onlinePeerIds, sendPairRequest]
   );
 
   const handleAcceptPairRequest = useCallback(() => {
     if (!incomingRequest) return;
-    connectToRoom(incomingRequest.roomId);
+    const canonicalId = incomingRequest.deviceId || incomingRequest.roomId;
+    const liveTransportId = incomingRequest.transportId || incomingRequest.roomId;
+    connectToRoom(liveTransportId, canonicalId);
     setIncomingRequest(null);
   }, [connectToRoom, incomingRequest]);
 
@@ -759,6 +777,7 @@ export default function App() {
               networkCodes={networkCodes}
               deviceName={deviceName}
               activeRoomId={lanRoomId}
+              onlinePeerIds={onlinePeerIds}
               isConnected={isConnected}
               onChangeDeviceName={handleUpdateDeviceName}
               onRefresh={refreshDiscovery}

@@ -209,6 +209,8 @@ export type DeviceType = 'mobile' | 'tablet' | 'desktop';
 export interface LanPeer {
   id: string;
   roomId: string;
+  deviceId?: string;
+  transportId?: string;
   deviceName: string;
   deviceType: DeviceType;
   isAvailable: boolean;
@@ -219,4 +221,6 @@ export interface IncomingPairRequest {
   fromName: string;
   fromType: DeviceType;
   roomId: string;
+  deviceId?: string;
+  transportId?: string;
 }

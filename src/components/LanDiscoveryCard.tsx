@@ -10,6 +10,7 @@ interface LanDiscoveryCardProps {
   networkCodes: string[];
   deviceName: string;
   activeRoomId: string;
+  onlinePeerIds?: string[];
   isConnected: boolean;
   onChangeDeviceName: (name: string) => void;
   onRefresh: () => void;
@@ -29,6 +30,7 @@ export function LanDiscoveryCard({
   networkCodes,
   deviceName,
   activeRoomId,
+  onlinePeerIds = [],
   isConnected,
   onChangeDeviceName,
   onRefresh,
@@ -54,7 +56,7 @@ export function LanDiscoveryCard({
             <Radar
               className={`w-4 h-4 shrink-0 ${
                 status === 'ready'
-                  ? 'text-[#0F62FE] dark:text-[#4589FF]'
+                  ? `text-[#0F62FE] dark:text-[#4589FF] ${peers.length === 0 ? 'animate-pulse' : ''}`
                   : 'text-slate-400'
               }`}
             />
@@ -183,10 +185,13 @@ export function LanDiscoveryCard({
       ) : (
         <ul className="divide-y divide-slate-100 dark:divide-slate-800/80">
           {peers.map((peer) => {
-            const isCurrentPartner = isConnected && peer.roomId === activeRoomId;
+            const canonicalId = peer.deviceId || peer.roomId;
+            const isCurrentPartner =
+              onlinePeerIds.includes(canonicalId) ||
+              (isConnected && peer.roomId === activeRoomId);
             return (
               <li
-                key={peer.id}
+                key={canonicalId}
                 className="py-3 first:pt-0 last:pb-0 flex items-center justify-between gap-3"
               >
                 <div className="flex items-center gap-3 min-w-0">
@@ -198,7 +203,7 @@ export function LanDiscoveryCard({
                       {peer.deviceName}
                     </div>
                     <div className="text-xs text-slate-500 dark:text-slate-400 font-mono truncate">
-                      {peer.roomId.startsWith('2cdrop-') ? peer.roomId : `Phòng ${peer.roomId}`}
+                      {canonicalId.startsWith('2cdrop-') ? canonicalId : `Phòng ${canonicalId}`}
                       {!peer.isAvailable && !isCurrentPartner ? ' · Đang bận' : ''}
                     </div>
                   </div>

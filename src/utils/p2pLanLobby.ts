@@ -11,14 +11,16 @@ const ICE_SERVERS: RTCIceServer[] = [
 ];
 
 const LOBBY_PREFIX = 'TFNB-LAN-';
-const SLOT_COUNT = 6; // Generous headroom for rapid reloads / iOS zombie sockets
+const SLOT_COUNT = 4; // Lower slot count reduces 0.peerjs.com signaling noise & rate limits
 const HEARTBEAT_MS = 5000;
-const CONNECT_TIMEOUT_MS = 10000; // Matches usePeerTransfer.ts so iOS Safari ICE never times out early
-const STALE_PEER_MS = 28000;
+const CONNECT_TIMEOUT_MS = 7000; // Balanced: clears dead zombies quickly while letting iOS Safari gather ICE
+const STALE_PEER_MS = 26000;
 
 interface LobbyProfile {
   selfId: string;
   roomId: string;
+  deviceId: string;
+  transportId: string;
   deviceName: string;
   deviceType: DeviceType;
   isAvailable: boolean;
@@ -46,6 +48,8 @@ interface WireMessage {
   type?: string;
   id?: string;
   roomId?: string;
+  deviceId?: string;
+  transportId?: string;
   deviceName?: string;
   deviceType?: DeviceType;
   isAvailable?: boolean;
@@ -96,7 +100,6 @@ function parseWireMessage(raw: unknown): WireMessage | null {
 function sendJsonRaw(conn: DataConnection, payload: WireMessage): boolean {
   if (!conn.open) return false;
   try {
-    // Use plain JSON strings over raw DataChannel (exact proven pattern from usePeerTransfer.ts)
     conn.send(JSON.stringify(payload));
     return true;
   } catch {
@@ -104,12 +107,15 @@ function sendJsonRaw(conn: DataConnection, payload: WireMessage): boolean {
   }
 }
 
+function peerDedupeKey(peer: LanPeer): string {
+  return (peer.deviceId || peer.roomId).trim().toUpperCase();
+}
+
 /**
- * Fault-tolerant 6-slot PeerJS mesh for a single hashed Wi-Fi network.
- * Uses the exact proven connection style from usePeerTransfer.ts:
- * - serialization: 'raw' with plain JSON string messages (zero iOS Safari serializer quirks)
- * - 5 STUN servers + iceCandidatePoolSize: 4 + 10s connect timeout
- * - bidirectional slot probing with deterministic glare tie-breaking so either OS can connect
+ * Fault-tolerant 4-slot PeerJS mesh for a single hashed Wi-Fi network.
+ * Uses the proven raw JSON connection style from usePeerTransfer.ts, rotates empty-slot probes
+ * gently so 0.peerjs.com never throttles, and broadcasts both canonical deviceId and live transportId
+ * so remembered devices (PC <-> iPhone) auto-reconnect in <1s even across zombie fallback IDs.
  */
 class SingleNetworkLobby {
   private readonly baseLobbyId: string;
@@ -216,23 +222,21 @@ class SingleNetworkLobby {
       this.probeRound = 0;
       this.onState(this.baseLobbyId, true);
 
-      // Probe immediately, then do one fast follow-up probe
-      this.probeOtherSlots(false);
+      // Probe immediately to lower slots + slot 0, then do one fast bidirectional follow-up
+      this.probeSlots(false);
       this.followUpTimer = setTimeout(() => {
         if (this.destroyed || this.peer !== peer || !peer.open) return;
         this.broadcastAnnounce();
-        this.probeOtherSlots(true);
-      }, 1800);
+        this.probeSlots(true);
+      }, 1500);
 
       this.heartbeatTimer = setInterval(() => {
         if (this.destroyed || this.peer !== peer) return;
         this.probeRound += 1;
         this.cleanupStaleLinks();
         this.broadcastAnnounce();
-        // Periodically probe all slots (including higher indices) so even if slot -0 stayed passive
-        // and an inbound iOS->PC dial failed, the PC->iOS direction automatically establishes the link.
-        const includeAllSlots = this.probeRound % 2 === 1 || this.countDiscoveredPeers() === 0;
-        this.probeOtherSlots(includeAllSlots);
+        // Gently probe missing slots so 0.peerjs.com does not throttle requests from the same Wi-Fi IP
+        this.probeSlots(this.countDiscoveredPeers() === 0 || this.probeRound % 2 === 1);
       }, HEARTBEAT_MS);
     });
 
@@ -253,7 +257,6 @@ class SingleNetworkLobby {
       const errType = (err as { type?: string }).type;
 
       if (errType === 'unavailable-id' && !useRandomId) {
-        // Slot occupied (or temporarily held by zombie socket after reload) -> try next slot immediately
         this.claimNextSlot(slotIndex + 1);
         return;
       }
@@ -299,26 +302,37 @@ class SingleNetworkLobby {
     return count;
   }
 
-  private probeOtherSlots(includeHigherSlots: boolean): void {
+  private probeSlots(includeHigherSlots: boolean): void {
     const peer = this.peer;
     if (!peer || !peer.open || this.destroyed) return;
 
     const myIndex = this.mySlotIndex;
+    const candidates: number[] = [];
 
     for (let i = 0; i < SLOT_COUNT; i += 1) {
       if (myIndex !== null && i === myIndex) continue;
       if (!includeHigherSlots && myIndex !== null && i > myIndex) continue;
-
       const targetId = slotIdFor(this.baseLobbyId, i);
       if (targetId === this.myPeerId) continue;
-
       const existing = this.links.get(targetId);
       if ((existing && existing.conn.open) || this.connectingSlots.has(targetId)) continue;
+      candidates.push(i);
+    }
+
+    // Dial lower slots first (highest probability of holding an existing device),
+    // and cap higher-slot probes to at most 2 per tick to avoid signaling burst throttling
+    const prioritized =
+      candidates.length <= 3
+        ? candidates
+        : candidates.slice(0, 2).concat([candidates[(this.probeRound + 2) % candidates.length]]);
+
+    for (const i of prioritized) {
+      const targetId = slotIdFor(this.baseLobbyId, i);
+      if (this.connectingSlots.has(targetId)) continue;
 
       this.connectingSlots.add(targetId);
       let conn: DataConnection;
       try {
-        // Exact proven PeerJS connection options matching usePeerTransfer.ts
         conn = peer.connect(targetId, {
           reliable: true,
           serialization: 'raw',
@@ -374,7 +388,6 @@ class SingleNetworkLobby {
     const now = Date.now();
     const existing = this.links.get(remotePeerId);
     if (existing && existing.conn !== conn) {
-      // Deterministic simultaneous-open glare tie-breaking (same strategy as usePeerTransfer.ts)
       const isGlareRace = existing.conn.open && Math.abs(now - existing.openedAt) < 4000;
       if (isGlareRace) {
         const preferOutbound = this.myPeerId > remotePeerId;
@@ -389,7 +402,6 @@ class SingleNetworkLobby {
         }
       }
       if (existing.conn.open && !conn.open) {
-        // Keep the already-open link until the replacement actually opens
         return;
       }
       try {
@@ -434,12 +446,17 @@ class SingleNetworkLobby {
         const roomId = sanitizeRoomId(msg.roomId);
         if (!roomId) return;
         const self = this.getProfile();
-        if (roomId === self.roomId) return;
+        const canonicalId = sanitizeRoomId(msg.deviceId) || roomId;
+        const liveTransportId = sanitizeRoomId(msg.transportId) || roomId;
+        if (canonicalId.toUpperCase() === self.deviceId.toUpperCase()) return;
+
         const id =
           typeof msg.id === 'string' && msg.id.length >= 6 ? msg.id.slice(0, 64) : remotePeerId;
         link.peerInfo = {
           id,
           roomId,
+          deviceId: canonicalId,
+          transportId: liveTransportId,
           deviceName: sanitizeName(msg.deviceName),
           deviceType: sanitizeType(msg.deviceType),
           isAvailable: msg.isAvailable !== false,
@@ -455,14 +472,20 @@ class SingleNetworkLobby {
 
       if (msg.type === 'relay:list' && Array.isArray(msg.peers)) {
         const self = this.getProfile();
+        const selfKey = self.deviceId.toUpperCase();
         link.relayedPeers = msg.peers
           .map((p): LanPeer | null => {
             if (!p || typeof p !== 'object') return null;
             const roomId = sanitizeRoomId(p.roomId);
-            if (!roomId || roomId === self.roomId) return null;
+            if (!roomId) return null;
+            const canonicalId = sanitizeRoomId(p.deviceId) || roomId;
+            if (canonicalId.toUpperCase() === selfKey) return null;
+            const liveTransportId = sanitizeRoomId(p.transportId) || roomId;
             return {
               id: typeof p.id === 'string' && p.id.length >= 6 ? p.id.slice(0, 64) : roomId,
               roomId,
+              deviceId: canonicalId,
+              transportId: liveTransportId,
               deviceName: sanitizeName(p.deviceName),
               deviceType: sanitizeType(p.deviceType),
               isAvailable: p.isAvailable !== false,
@@ -481,6 +504,8 @@ class SingleNetworkLobby {
           fromName: sender?.deviceName || sanitizeName(msg.fromName),
           fromType: sender?.deviceType || sanitizeType(msg.fromType),
           roomId: sender?.roomId || sanitizeRoomId(msg.roomId),
+          deviceId: sender?.deviceId || sanitizeRoomId(msg.deviceId),
+          transportId: sender?.transportId || sanitizeRoomId(msg.transportId),
         };
         if (!payload.roomId) return;
         if (msg.targetId === self.selfId) {
@@ -514,6 +539,8 @@ class SingleNetworkLobby {
       type: 'announce',
       id: self.selfId,
       roomId: self.roomId,
+      deviceId: self.deviceId,
+      transportId: self.transportId,
       deviceName: self.deviceName,
       deviceType: self.deviceType,
       isAvailable: self.isAvailable,
@@ -523,15 +550,15 @@ class SingleNetworkLobby {
   private sendRelayListTo(targetLink: ConnectedLink): void {
     if (!targetLink.conn.open) return;
     const peers: LanPeer[] = [];
-    const seenRooms = new Set<string>();
-    const targetRoom = targetLink.peerInfo?.roomId || '';
-    const selfRoom = this.getProfile().roomId;
+    const seen = new Set<string>();
+    const targetKey = targetLink.peerInfo ? peerDedupeKey(targetLink.peerInfo) : '';
+    const selfKey = this.getProfile().deviceId.toUpperCase();
 
     this.links.forEach((other) => {
       if (other === targetLink || !other.conn.open || !other.peerInfo) return;
-      const r = other.peerInfo.roomId;
-      if (!r || r === targetRoom || r === selfRoom || seenRooms.has(r)) return;
-      seenRooms.add(r);
+      const k = peerDedupeKey(other.peerInfo);
+      if (!k || k === targetKey || k === selfKey || seen.has(k)) return;
+      seen.add(k);
       peers.push(other.peerInfo);
     });
 
@@ -574,17 +601,18 @@ class SingleNetworkLobby {
   }
 
   private emitMergedPeers(): void {
-    const selfRoom = this.getProfile().roomId;
+    const selfKey = this.getProfile().deviceId.toUpperCase();
     const merged: LanPeer[] = [];
-    const seenRooms = new Set<string>();
+    const seen = new Set<string>();
 
     const add = (peer?: LanPeer) => {
-      if (!peer || !peer.roomId || peer.roomId === selfRoom || seenRooms.has(peer.roomId)) return;
-      seenRooms.add(peer.roomId);
+      if (!peer) return;
+      const k = peerDedupeKey(peer);
+      if (!k || k === selfKey || seen.has(k)) return;
+      seen.add(k);
       merged.push(peer);
     };
 
-    // Direct peers take priority over relayed peers
     this.links.forEach((link) => add(link.peerInfo));
     this.links.forEach((link) => {
       for (const rp of link.relayedPeers) add(rp);
@@ -618,6 +646,8 @@ class SingleNetworkLobby {
       fromName: self.deviceName,
       fromType: self.deviceType,
       roomId: self.roomId,
+      deviceId: self.deviceId,
+      transportId: self.transportId,
     };
 
     let sent = false;
@@ -636,7 +666,7 @@ class SingleNetworkLobby {
     if (this.destroyed) return;
     if (this.peer && this.peer.open) {
       this.broadcastAnnounce();
-      this.probeOtherSlots(true);
+      this.probeSlots(true);
       this.broadcastRelayLists();
     } else if (this.peer && this.peer.disconnected) {
       try {
@@ -656,9 +686,8 @@ class SingleNetworkLobby {
 }
 
 /**
- * Serverless PeerJS 6-slot bidirectional mesh Wi-Fi/LAN discovery manager.
- * Works across both static hosts (ais-pre, PWAs, GitHub Pages) and dev hosts (ais-dev)
- * so devices on the same Wi-Fi always discover each other regardless of host URL.
+ * Serverless PeerJS 4-slot bidirectional mesh Wi-Fi/LAN discovery manager.
+ * Works across both static hosts (ais-pre, PWAs, GitHub Pages) and dev hosts (ais-dev).
  */
 export class P2pLanLobby {
   private readonly getProfile: () => LobbyProfile;
@@ -699,13 +728,14 @@ export class P2pLanLobby {
   private handlePeers(lobbyId: string, peers: LanPeer[]): void {
     if (this.destroyed) return;
     this.peersByLobby.set(lobbyId, peers);
-    const selfRoom = this.getProfile().roomId;
+    const selfKey = this.getProfile().deviceId.toUpperCase();
     const merged: LanPeer[] = [];
     const seen = new Set<string>();
     this.peersByLobby.forEach((list) => {
       for (const peer of list) {
-        if (!peer.roomId || peer.roomId === selfRoom || seen.has(peer.roomId)) continue;
-        seen.add(peer.roomId);
+        const k = peerDedupeKey(peer);
+        if (!k || k === selfKey || seen.has(k)) continue;
+        seen.add(k);
         merged.push(peer);
       }
     });

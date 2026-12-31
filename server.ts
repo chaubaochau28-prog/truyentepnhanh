@@ -22,11 +22,15 @@ interface PendingPairRequest {
   fromName: string;
   fromType: DeviceType;
   roomId: string;
+  deviceId?: string;
+  transportId?: string;
 }
 
 interface LanPeerRecord {
   id: string;
   roomId: string;
+  deviceId: string;
+  transportId: string;
   deviceName: string;
   deviceType: DeviceType;
   isAvailable: boolean;
@@ -40,6 +44,8 @@ interface LanPeerRecord {
 interface PublicLanPeer {
   id: string;
   roomId: string;
+  deviceId?: string;
+  transportId?: string;
   deviceName: string;
   deviceType: DeviceType;
   isAvailable: boolean;
@@ -246,6 +252,8 @@ function getMatchingPeers(target: LanPeerRecord): PublicLanPeer[] {
       result.push({
         id: other.id,
         roomId: other.roomId,
+        deviceId: other.deviceId || other.roomId,
+        transportId: other.transportId || other.roomId,
         deviceName: other.deviceName,
         deviceType: other.deviceType,
         isAvailable: other.isAvailable,
@@ -311,6 +319,8 @@ function deliverPairRequest(from: LanPeerRecord, target: LanPeerRecord): boolean
     fromName: from.deviceName,
     fromType: from.deviceType,
     roomId: from.roomId,
+    deviceId: from.deviceId || from.roomId,
+    transportId: from.transportId || from.roomId,
   };
 
   if (target.ws && target.ws.readyState === WebSocket.OPEN) {
@@ -356,9 +366,13 @@ async function startServer() {
         res.status(503).json({ error: 'Discovery capacity reached' });
         return;
       }
+      const canonicalId = sanitizeRoomId(body.deviceId) || roomId;
+      const liveTransportId = sanitizeRoomId(body.transportId) || roomId;
       record = {
         id: providedId || crypto.randomUUID(),
         roomId,
+        deviceId: canonicalId,
+        transportId: liveTransportId,
         deviceName: sanitizeDeviceName(body.deviceName),
         deviceType: sanitizeDeviceType(body.deviceType),
         isAvailable: body.isAvailable !== false,
@@ -376,6 +390,8 @@ async function startServer() {
       nextHashes.forEach((h) => affected.add(h));
 
       record.roomId = roomId;
+      record.deviceId = sanitizeRoomId(body.deviceId) || roomId;
+      record.transportId = sanitizeRoomId(body.transportId) || roomId;
       record.deviceName = sanitizeDeviceName(body.deviceName);
       record.deviceType = sanitizeDeviceType(body.deviceType);
       record.isAvailable = body.isAvailable !== false;
@@ -447,6 +463,8 @@ async function startServer() {
     const record: LanPeerRecord = {
       id: crypto.randomUUID(),
       roomId: '',
+      deviceId: '',
+      transportId: '',
       deviceName: 'Thiết bị nội bộ',
       deviceType: 'desktop',
       isAvailable: true,
@@ -483,6 +501,8 @@ async function startServer() {
         nextHashes.forEach((h) => affected.add(h));
 
         record.roomId = nextRoomId;
+        record.deviceId = sanitizeRoomId(msg.deviceId) || nextRoomId;
+        record.transportId = sanitizeRoomId(msg.transportId) || nextRoomId;
         record.deviceName = sanitizeDeviceName(msg.deviceName);
         record.deviceType = sanitizeDeviceType(msg.deviceType);
         record.isAvailable = msg.isAvailable !== false;

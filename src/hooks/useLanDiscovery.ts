@@ -12,6 +12,7 @@ export type DiscoveryTransport = 'ws+p2p' | 'http+p2p' | 'ws' | 'http' | 'p2p' |
 
 interface UseLanDiscoveryOptions {
   roomId: string;
+  canonicalDeviceId?: string;
   isConnected: boolean;
   onIncomingPairRequest?: (req: IncomingPairRequest) => void;
 }
@@ -21,6 +22,7 @@ const DEVICE_NAME_STORAGE_KEY = 'tfnb-device-name';
 
 export function useLanDiscovery({
   roomId,
+  canonicalDeviceId,
   isConnected,
   onIncomingPairRequest,
 }: UseLanDiscoveryOptions) {
@@ -59,6 +61,7 @@ export function useLanDiscovery({
   const retryCountRef = useRef(0);
   const unmountedRef = useRef(false);
   const roomIdRef = useRef(roomId);
+  const canonicalIdRef = useRef(canonicalDeviceId || roomId);
   const isAvailableRef = useRef(!isConnected);
   const deviceNameRef = useRef(deviceName);
   const deviceTypeRef = useRef(detectDeviceType());
@@ -67,6 +70,10 @@ export function useLanDiscovery({
   useEffect(() => {
     roomIdRef.current = roomId;
   }, [roomId]);
+
+  useEffect(() => {
+    canonicalIdRef.current = canonicalDeviceId || roomId;
+  }, [canonicalDeviceId, roomId]);
 
   useEffect(() => {
     isAvailableRef.current = !isConnected;
@@ -92,6 +99,8 @@ export function useLanDiscovery({
     () => ({
       selfId: p2pSelfIdRef.current,
       roomId: roomIdRef.current,
+      deviceId: canonicalIdRef.current || roomIdRef.current,
+      transportId: roomIdRef.current,
       deviceName: deviceNameRef.current,
       deviceType: deviceTypeRef.current,
       isAvailable: isAvailableRef.current,
@@ -126,6 +135,8 @@ export function useLanDiscovery({
         JSON.stringify({
           type: 'announce',
           roomId: roomIdRef.current,
+          deviceId: canonicalIdRef.current || roomIdRef.current,
+          transportId: roomIdRef.current,
           deviceName: deviceNameRef.current,
           deviceType: deviceTypeRef.current,
           isAvailable: isAvailableRef.current,
@@ -146,6 +157,8 @@ export function useLanDiscovery({
         body: JSON.stringify({
           peerId: selfIdRef.current || undefined,
           roomId: roomIdRef.current,
+          deviceId: canonicalIdRef.current || roomIdRef.current,
+          transportId: roomIdRef.current,
           deviceName: deviceNameRef.current,
           deviceType: deviceTypeRef.current,
           isAvailable: isAvailableRef.current,
@@ -563,15 +576,28 @@ export function useLanDiscovery({
     return false;
   }, []);
 
-  // Merge peers from server discovery and serverless P2P Wi-Fi lobby, deduplicated by roomId
+  // Merge peers from server discovery and serverless P2P Wi-Fi lobby, deduplicated by canonical deviceId
   const nearbyDevices: LanPeer[] = [];
-  const seenRoomIds = new Set<string>();
+  const seenKeys = new Set<string>();
+  const normalizedSelfKey = (canonicalDeviceId || roomId).trim().toUpperCase();
   const normalizedSelfRoom = roomId.trim().toUpperCase();
   for (const peer of [...serverPeers, ...p2pPeers]) {
+    const peerKey = (peer.deviceId || peer.roomId).trim().toUpperCase();
     const peerRoom = peer.roomId.trim().toUpperCase();
-    if (!peerRoom || peerRoom === normalizedSelfRoom || seenRoomIds.has(peerRoom)) continue;
-    seenRoomIds.add(peerRoom);
-    nearbyDevices.push(peer);
+    if (
+      !peerKey ||
+      peerKey === normalizedSelfKey ||
+      peerRoom === normalizedSelfRoom ||
+      seenKeys.has(peerKey)
+    ) {
+      continue;
+    }
+    seenKeys.add(peerKey);
+    nearbyDevices.push({
+      ...peer,
+      deviceId: peer.deviceId || peer.roomId,
+      transportId: peer.transportId || peer.roomId,
+    });
   }
 
   const status: DiscoveryStatus =

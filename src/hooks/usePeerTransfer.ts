@@ -42,10 +42,10 @@ const UI_UPDATE_INTERVAL_MS = 100;
 
 const HEARTBEAT_INTERVAL_MS = 15000;
 const HEARTBEAT_TIMEOUT_MS = 5000;
-const BACKOFF_DELAYS_MS = [1500, 3000, 6000, 12000, 20000, 30000];
-const MAX_ID_COLLISION_RETRIES = 3;
-const ID_COLLISION_RETRY_DELAY_MS = 1500;
-const ZOMBIE_ID_RECLAIM_DELAY_MS = 12000;
+const BACKOFF_DELAYS_MS = [1200, 2500, 5000, 10000, 18000, 25000];
+const MAX_ID_COLLISION_RETRIES = 1;
+const ID_COLLISION_RETRY_DELAY_MS = 600;
+const ZOMBIE_ID_RECLAIM_DELAY_MS = 45000;
 
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -257,6 +257,7 @@ export function usePeerTransfer({
   const reclaimTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const usingFallbackTransportRef = useRef(false);
   const transportPeerIdRef = useRef<string>(identity.deviceId);
+  const liveTransportIdsRef = useRef<Map<string, string>>(new Map());
   const otherTabAliveRef = useRef(false);
   const pairPinExpiryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingUrlPairRef = useRef<{ pairId: string; pin: string; transportId?: string } | null>(null);
@@ -1228,11 +1229,12 @@ export function usePeerTransfer({
         manualDisconnectRef.current.delete(peerId);
       }
 
+      const dialTarget = liveTransportIdsRef.current.get(peerId) || peerId;
       connectingSetRef.current.add(peerId);
       syncOnlineState();
 
       try {
-        const conn = peer.connect(peerId, {
+        const conn = peer.connect(dialTarget, {
           reliable: true,
           serialization: 'raw',
         });
@@ -1240,6 +1242,9 @@ export function usePeerTransfer({
         const connectTimeout = setTimeout(() => {
           if (!conn.open && connectingSetRef.current.has(peerId)) {
             connectingSetRef.current.delete(peerId);
+            if (dialTarget !== peerId) {
+              liveTransportIdsRef.current.delete(peerId);
+            }
             try {
               conn.close();
             } catch {
@@ -1248,7 +1253,7 @@ export function usePeerTransfer({
             syncOnlineState();
             scheduleReconnect(peerId);
           }
-        }, 10000);
+        }, 9000);
 
         conn.on('open', () => clearTimeout(connectTimeout));
         conn.on('close', () => clearTimeout(connectTimeout));
@@ -1257,11 +1262,38 @@ export function usePeerTransfer({
         setupSlot(conn, peerId, { initiatedByMe: true, purpose: 'auth' });
       } catch {
         connectingSetRef.current.delete(peerId);
+        if (dialTarget !== peerId) {
+          liveTransportIdsRef.current.delete(peerId);
+        }
         syncOnlineState();
         scheduleReconnect(peerId);
       }
     },
     [clearReconnectTimer, scheduleReconnect, setupSlot, syncOnlineState]
+  );
+
+  const notifyPairedPeerSighting = useCallback(
+    (canonicalPeerId: string, liveTransportId?: string) => {
+      if (!canonicalPeerId || canonicalPeerId === identityRef.current.deviceId) return;
+      const cleanTransport = liveTransportId?.trim() || canonicalPeerId;
+      const prevTransport = liveTransportIdsRef.current.get(canonicalPeerId);
+      liveTransportIdsRef.current.set(canonicalPeerId, cleanTransport);
+
+      const isPaired = pairedDevicesRef.current.some((d) => d.peerId === canonicalPeerId);
+      if (!isPaired) return;
+      if (manualDisconnectRef.current.has(canonicalPeerId)) return;
+      if (peerSlotsRef.current.get(canonicalPeerId)?.conn.open) return;
+
+      // If this remembered device just appeared on Wi-Fi/LAN (or switched fallback transport ID),
+      // immediately cancel backoff and dial its live reachable PeerJS ID.
+      if (!connectingSetRef.current.has(canonicalPeerId) || prevTransport !== cleanTransport) {
+        if (prevTransport && prevTransport !== cleanTransport) {
+          connectingSetRef.current.delete(canonicalPeerId);
+        }
+        dialPairedPeerRef.current(canonicalPeerId, true);
+      }
+    },
+    []
   );
 
   useEffect(() => {
@@ -1329,11 +1361,16 @@ export function usePeerTransfer({
   );
 
   const connectToRoom = useCallback(
-    (rawTargetId: string) => {
+    (rawTargetId: string, canonicalDeviceId?: string) => {
       const targetId = normalizeDialTarget(rawTargetId);
-      if (!targetId || targetId === identityRef.current.deviceId) {
+      const canonicalId = canonicalDeviceId?.trim() || targetId;
+      if (!targetId || canonicalId === identityRef.current.deviceId) {
         onNotifyRef.current('Mã thiết bị hoặc mã phòng không hợp lệ.', 'error');
         return;
+      }
+
+      if (targetId !== canonicalId) {
+        liveTransportIdsRef.current.set(canonicalId, targetId);
       }
 
       const peer = peerRef.current;
@@ -1343,27 +1380,27 @@ export function usePeerTransfer({
         return;
       }
 
-      manualDisconnectRef.current.delete(targetId);
+      manualDisconnectRef.current.delete(canonicalId);
       setErrorMessage(null);
 
       // If already authenticated & online, just focus it
-      if (peerSlotsRef.current.get(targetId)?.conn.open) {
-        activePeerIdRef.current = targetId;
-        setActivePeerId(targetId);
+      if (peerSlotsRef.current.get(canonicalId)?.conn.open) {
+        activePeerIdRef.current = canonicalId;
+        setActivePeerId(canonicalId);
         syncOnlineState();
         return;
       }
 
-      connectingSetRef.current.add(targetId);
+      connectingSetRef.current.add(canonicalId);
       syncOnlineState();
       try {
         const conn = peer.connect(targetId, {
           reliable: true,
           serialization: 'raw',
         });
-        setupSlot(conn, targetId, { initiatedByMe: true, purpose: 'auth' });
+        setupSlot(conn, canonicalId, { initiatedByMe: true, purpose: 'auth' });
       } catch {
-        connectingSetRef.current.delete(targetId);
+        connectingSetRef.current.delete(canonicalId);
         setErrorMessage('Không thể kết nối tới thiết bị kia.');
         setConnectionState('error');
       }
@@ -1485,7 +1522,11 @@ export function usePeerTransfer({
       if (isFallback) {
         reclaimTimerRef.current = setTimeout(() => {
           if (!mountedRef.current || peerRef.current !== peer) return;
-          if (peerSlotsRef.current.size === 0 && !pairingSessionRef.current) {
+          if (
+            document.visibilityState === 'visible' &&
+            peerSlotsRef.current.size === 0 &&
+            !pairingSessionRef.current
+          ) {
             idCollisionRetriesRef.current = 0;
             initPersistentPeer();
           }
@@ -1552,8 +1593,14 @@ export function usePeerTransfer({
       if (errType === 'peer-unavailable') {
         const msg = String(err.message || '');
         connectingSetRef.current.forEach((targetId) => {
-          if (msg.includes(targetId)) {
+          const cachedTransport = liveTransportIdsRef.current.get(targetId);
+          const matched =
+            msg.includes(targetId) || (cachedTransport ? msg.includes(cachedTransport) : false);
+          if (matched) {
             connectingSetRef.current.delete(targetId);
+            if (cachedTransport && cachedTransport !== targetId) {
+              liveTransportIdsRef.current.delete(targetId);
+            }
             if (pairedDevicesRef.current.some((d) => d.peerId === targetId)) {
               scheduleReconnect(targetId);
             }
@@ -1572,9 +1619,14 @@ export function usePeerTransfer({
     });
   }, [connectToRoom, destroyPeer, pairWithQrPayload, reconnectAllPaired, scheduleReconnect, setupSlot, syncOnlineState]);
 
-  // Initial mount: read ?pair=...&pin=... (or legacy ?room=...) and boot persistent Peer
+  // Initial mount: request persistent storage (prevents iOS eviction), read URL params, and boot Peer
   useEffect(() => {
     mountedRef.current = true;
+    try {
+      void navigator.storage?.persist?.();
+    } catch {
+      // Ignore
+    }
     const params = new URLSearchParams(window.location.search);
     const urlPair = params.get('pair');
     const urlPin = params.get('pin');
@@ -2284,6 +2336,7 @@ export function usePeerTransfer({
     togglePairedAutoAccept,
     removePaired,
     reconnectPeerNow: (peerId: string) => dialPairedPeer(peerId, true),
+    notifyPairedPeerSighting,
     connectToRoom,
     disconnectCurrent,
     regenerateRoom,
