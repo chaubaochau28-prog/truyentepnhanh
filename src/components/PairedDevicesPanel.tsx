@@ -7,32 +7,24 @@ import {
   Copy,
   Laptop,
   Link2,
-  Loader2,
   Pencil,
   QrCode,
   RefreshCw,
   ShieldCheck,
   Smartphone,
-  Trash2,
   X,
 } from 'lucide-react';
-import type { DeviceIdentity, PairedDevice, PairingPinSession } from '../types/transfer';
-import { formatDateTime } from '../utils/format';
+import type { DeviceIdentity, PairingPinSession } from '../types/transfer';
 
 interface PairedDevicesPanelProps {
   identity: DeviceIdentity;
-  pairedDevices: PairedDevice[];
-  onlinePeerIds: string[];
-  connectingPeerIds: string[];
-  activePeerId: string | null;
+  hasPairedDevices: boolean;
+  hasOnlinePeer: boolean;
   pairingSession: PairingPinSession | null;
   onUpdateDeviceName: (name: string) => void;
   onStartPairing: () => void;
   onCancelPairing: () => void;
   onOpenScanner: () => void;
-  onSelectPeer: (peerId: string) => void;
-  onReconnectPeer: (peerId: string) => void;
-  onRemovePeer: (peerId: string) => void;
   onCopySuccess: (label: string) => void;
 }
 
@@ -45,18 +37,13 @@ function formatCountdown(remainingMs: number): string {
 
 export function PairedDevicesPanel({
   identity,
-  pairedDevices,
-  onlinePeerIds,
-  connectingPeerIds,
-  activePeerId,
+  hasPairedDevices,
+  hasOnlinePeer,
   pairingSession,
   onUpdateDeviceName,
   onStartPairing,
   onCancelPairing,
   onOpenScanner,
-  onSelectPeer,
-  onReconnectPeer,
-  onRemovePeer,
   onCopySuccess,
 }: PairedDevicesPanelProps) {
   const [editingName, setEditingName] = useState(false);
@@ -77,7 +64,7 @@ export function PairedDevicesPanel({
     hasAutoShownQrRef.current = true;
     const params = new URLSearchParams(window.location.search);
     const hasIncomingLink = params.has('pair') || params.has('room');
-    if (onlinePeerIds.length === 0 && !pairingSession && !hasIncomingLink) {
+    if (!hasPairedDevices && !hasOnlinePeer && !pairingSession && !hasIncomingLink) {
       onStartPairing();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -292,114 +279,14 @@ export function PairedDevicesPanel({
         </div>
       )}
 
-      {/* Saved Paired Devices List */}
-      <div className="border-t border-slate-200/80 dark:border-slate-800 pt-3.5">
-        <div className="flex items-center justify-between mb-2">
-          <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-            Đã ghép đôi ({pairedDevices.length})
-          </span>
-        </div>
-
-        {pairedDevices.length === 0 ? (
-          <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E14] border border-dashed border-slate-200 dark:border-slate-800 px-3.5 py-4 text-center text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            Chưa có thiết bị nào được lưu. Quét mã QR phía trên hoặc bấm{' '}
-            <strong className="font-medium text-slate-700 dark:text-slate-300">
-              Tạo mã QR để kết nối
-            </strong>
-            .
+      {/* Helpful hint when no paired devices exist yet */}
+      {!hasPairedDevices && (
+        <div className="border-t border-slate-200/80 dark:border-slate-800 pt-3.5">
+          <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E14] border border-dashed border-slate-200 dark:border-slate-800 px-3.5 py-3.5 text-center text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+            Quét mã QR phía trên để ghép đôi lần đầu — sau đó thiết bị sẽ luôn hiện nổi bật ở đầu trang để kéo thả gửi ngay.
           </div>
-        ) : (
-          <ul className="divide-y divide-slate-100 dark:divide-slate-800/80">
-            {pairedDevices.map((device) => {
-              const isOnline = onlinePeerIds.includes(device.peerId);
-              const isConnecting = !isOnline && connectingPeerIds.includes(device.peerId);
-              const isSelected = activePeerId === device.peerId && isOnline;
-
-              return (
-                <li
-                  key={device.peerId}
-                  className="py-2.5 first:pt-0 last:pb-0 flex items-center justify-between gap-2.5"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="relative w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0">
-                      {device.deviceType === 'mobile' ? (
-                        <Smartphone className="w-4 h-4" />
-                      ) : (
-                        <Laptop className="w-4 h-4" />
-                      )}
-                      <span
-                        className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-white dark:border-[#121721] ${
-                          isOnline
-                            ? 'bg-emerald-500'
-                            : isConnecting
-                              ? 'bg-[#0F62FE] animate-pulse'
-                              : 'bg-slate-400'
-                        }`}
-                        title={isOnline ? 'Online' : isConnecting ? 'Đang kết nối' : 'Offline'}
-                      />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                        {device.name}
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        {isOnline
-                          ? isSelected
-                            ? `Online · Đang chọn gửi${device.source === 'lan' ? ' · Wi-Fi/LAN' : device.source === 'qr' ? ' · QR' : ''}`
-                            : `Online${device.source === 'lan' ? ' · Wi-Fi/LAN' : device.source === 'qr' ? ' · QR' : ''}`
-                          : isConnecting
-                            ? 'Đang tự kết nối lại...'
-                            : `Offline · ${formatDateTime(device.lastConnected)}${device.source === 'lan' ? ' · Wi-Fi/LAN' : device.source === 'qr' ? ' · QR' : ''}`}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-1 shrink-0">
-                    {isOnline ? (
-                      <button
-                        type="button"
-                        onClick={() => onSelectPeer(device.peerId)}
-                        disabled={isSelected}
-                        className={`min-h-[32px] px-2.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                          isSelected
-                            ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900 cursor-default'
-                            : 'bg-[#0F62FE] dark:bg-[#4589FF] hover:bg-[#0353E9] text-white'
-                        }`}
-                      >
-                        {isSelected ? 'Đang nối' : 'Chọn'}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => onReconnectPeer(device.peerId)}
-                        title="Thử kết nối lại ngay"
-                        aria-label={`Kết nối lại ${device.name}`}
-                        className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                      >
-                        {isConnecting ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0F62FE]" />
-                        ) : (
-                          <RefreshCw className="w-3.5 h-3.5" />
-                        )}
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() => onRemovePeer(device.peerId)}
-                      title="Hủy ghép đôi"
-                      aria-label={`Hủy ghép đôi ${device.name}`}
-                      className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </div>
+        </div>
+      )}
     </section>
   );
 }

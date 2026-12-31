@@ -7,6 +7,7 @@ import type {
   ControlMessage,
   DeviceIdentity,
   FileTransferItem,
+  IncomingFilePrompt,
   PairedDevice,
   PairingPinSession,
   PendingAuthPrompt,
@@ -53,6 +54,7 @@ const ICE_SERVERS: RTCIceServer[] = [
 
 interface QueuedSend {
   id: string;
+  targetPeerId?: string;
   file: File;
   isZip: boolean;
   fileCount: number;
@@ -60,6 +62,8 @@ interface QueuedSend {
 
 interface IncomingBuffer {
   id: string;
+  peerId: string;
+  senderName: string;
   name: string;
   size: number;
   mimeType: string;
@@ -74,6 +78,9 @@ interface IncomingBuffer {
   lastSampleBytes: number;
   smoothedSpeed: number;
   lastUiUpdate: number;
+  autoAccept: boolean;
+  awaitingConsent: boolean;
+  completedData?: { blobUrl: string; avgSpeed: number };
 }
 
 interface PeerSlot {
@@ -200,6 +207,7 @@ export function usePeerTransfer({
   const [activePeerId, setActivePeerId] = useState<string | null>(null);
   const [pairingSession, setPairingSession] = useState<PairingPinSession | null>(null);
   const [pendingAuthPrompt, setPendingAuthPrompt] = useState<PendingAuthInternal | null>(null);
+  const [incomingFilePrompts, setIncomingFilePrompts] = useState<IncomingFilePrompt[]>([]);
   const [duplicateTabWarning, setDuplicateTabWarning] = useState<boolean>(false);
 
   const [connectionState, setConnectionState] = useState<ConnectionState>('initializing');
@@ -358,8 +366,8 @@ export function usePeerTransfer({
     }
   }, []);
 
-  const getActiveConnection = useCallback((): DataConnection | null => {
-    const id = activePeerIdRef.current;
+  const getConnectionForPeer = useCallback((peerId?: string | null): DataConnection | null => {
+    const id = peerId || activePeerIdRef.current;
     if (!id) return null;
     const slot = peerSlotsRef.current.get(id);
     if (slot && slot.authenticated && slot.conn.open) {
@@ -367,6 +375,10 @@ export function usePeerTransfer({
     }
     return null;
   }, []);
+
+  const getActiveConnection = useCallback((): DataConnection | null => {
+    return getConnectionForPeer(activePeerIdRef.current);
+  }, [getConnectionForPeer]);
 
   const updateFileActivity = useCallback(
     (id: string, patch: Partial<FileTransferItem>) => {
@@ -717,8 +729,17 @@ export function usePeerTransfer({
         }
         case 'file-start': {
           const now = Date.now();
+          const trusted = pairedDevicesRef.current.find((d) => d.peerId === slot.remoteId);
+          const senderName =
+            trusted?.name || slot.deviceName || remoteDeviceNameRef.current || 'Thiết bị đối tác';
+          const explicitlyDisabled = trusted?.autoAccept === false;
+          const autoAccept = Boolean(trusted && trusted.autoAccept === true);
+          const awaitingConsent = explicitlyDisabled;
+
           const buffer: IncomingBuffer = {
             id: msg.id,
+            peerId: slot.remoteId,
+            senderName,
             name: msg.name,
             size: msg.size,
             mimeType: msg.mimeType || 'application/octet-stream',
@@ -733,6 +754,8 @@ export function usePeerTransfer({
             lastSampleBytes: 0,
             smoothedSpeed: 0,
             lastUiUpdate: 0,
+            autoAccept,
+            awaitingConsent,
           };
           incomingRef.current.set(msg.id, buffer);
 
@@ -745,23 +768,43 @@ export function usePeerTransfer({
             mimeType: buffer.mimeType,
             isZip: msg.isZip,
             fileCount: msg.fileCount,
-            status: 'transferring',
+            status: awaitingConsent ? 'queued' : 'transferring',
             progress: msg.size === 0 ? 100 : 0,
             bytesTransferred: 0,
             speedBps: 0,
             etaSeconds: null,
             startedAt: now,
+            errorMessage: awaitingConsent ? `Đang chờ xác nhận từ bạn (${senderName})` : undefined,
           };
           prependActivity(fileItem);
+
+          if (awaitingConsent) {
+            setIncomingFilePrompts((prev) => {
+              if (prev.some((p) => p.id === msg.id)) return prev;
+              return [
+                ...prev,
+                {
+                  id: msg.id,
+                  peerId: slot.remoteId,
+                  senderName,
+                  fileName: msg.name,
+                  size: msg.size,
+                  isZip: msg.isZip,
+                  fileCount: msg.fileCount || 1,
+                },
+              ];
+            });
+          }
           break;
         }
         case 'file-end': {
           const buf = incomingRef.current.get(msg.id);
           if (!buf) return;
-          incomingRef.current.delete(msg.id);
 
           if (cancelledIdsRef.current.has(msg.id)) {
+            incomingRef.current.delete(msg.id);
             cancelledIdsRef.current.delete(msg.id);
+            setIncomingFilePrompts((prev) => prev.filter((p) => p.id !== msg.id));
             return;
           }
 
@@ -773,6 +816,22 @@ export function usePeerTransfer({
           const elapsedSec = Math.max(0.1, (Date.now() - buf.startedAt) / 1000);
           const avgSpeed = buf.size / elapsedSec;
 
+          // If receiver explicitly disabled autoAccept for this device, hold until approved
+          if (buf.awaitingConsent) {
+            buf.completedData = { blobUrl, avgSpeed };
+            updateFileActivity(buf.id, {
+              status: 'queued',
+              progress: 100,
+              bytesTransferred: buf.size,
+              speedBps: avgSpeed,
+              etaSeconds: 0,
+              errorMessage: `Chờ bạn chấp nhận từ ${buf.senderName}`,
+            });
+            return;
+          }
+
+          incomingRef.current.delete(msg.id);
+
           updateFileActivity(buf.id, {
             status: 'completed',
             progress: 100,
@@ -781,9 +840,10 @@ export function usePeerTransfer({
             etaSeconds: 0,
             completedAt: Date.now(),
             blobUrl,
+            errorMessage: undefined,
           });
 
-          onNotifyRef.current(`Đã nhận xong: ${buf.name}`, 'success');
+          onNotifyRef.current(`Đã nhận ${buf.name} từ ${buf.senderName}`, 'success');
 
           onTransferCompletedRef.current?.({
             fileName: buf.name,
@@ -793,17 +853,23 @@ export function usePeerTransfer({
             isZip: buf.isZip,
             fileCount: buf.fileCount,
             roomId: identityRef.current.deviceId,
-            peerDeviceName: slot.deviceName || remoteDeviceNameRef.current || 'Thiết bị đối tác',
+            peerDeviceName: buf.senderName,
           });
 
-          if (autoDownloadRef.current) {
+          if (buf.autoAccept || autoDownloadRef.current) {
             triggerFileDownload(blobUrl, buf.name);
           }
           break;
         }
         case 'file-cancel': {
           cancelledIdsRef.current.add(msg.id);
+          const buf = incomingRef.current.get(msg.id);
+          if (buf?.completedData?.blobUrl) {
+            URL.revokeObjectURL(buf.completedData.blobUrl);
+            blobUrlsRef.current = blobUrlsRef.current.filter((u) => u !== buf.completedData!.blobUrl);
+          }
           incomingRef.current.delete(msg.id);
+          setIncomingFilePrompts((prev) => prev.filter((p) => p.id !== msg.id));
           updateFileActivity(msg.id, {
             status: 'cancelled',
             speedBps: 0,
@@ -846,6 +912,10 @@ export function usePeerTransfer({
           buf.smoothedSpeed === 0 ? instantSpeed : buf.smoothedSpeed * 0.65 + instantSpeed * 0.35;
         buf.lastSampleTime = now;
         buf.lastSampleBytes = buf.bytesReceived;
+      }
+
+      if (buf.awaitingConsent) {
+        return;
       }
 
       if (now - buf.lastUiUpdate >= UI_UPDATE_INTERVAL_MS || buf.bytesReceived >= buf.size) {
@@ -1538,6 +1608,108 @@ export function usePeerTransfer({
     onNotifyRef.current('Đã làm mới kết nối thiết bị', 'info');
   }, [initPersistentPeer]);
 
+  const acceptIncomingFile = useCallback(
+    (id: string) => {
+      setIncomingFilePrompts((prev) => prev.filter((p) => p.id !== id));
+      const buf = incomingRef.current.get(id);
+      if (!buf) return;
+      buf.awaitingConsent = false;
+
+      if (buf.completedData) {
+        const { blobUrl, avgSpeed } = buf.completedData;
+        incomingRef.current.delete(id);
+        updateFileActivity(buf.id, {
+          status: 'completed',
+          progress: 100,
+          bytesTransferred: buf.size,
+          speedBps: avgSpeed,
+          etaSeconds: 0,
+          completedAt: Date.now(),
+          blobUrl,
+          errorMessage: undefined,
+        });
+        onNotifyRef.current(`Đã nhận ${buf.name} từ ${buf.senderName}`, 'success');
+        onTransferCompletedRef.current?.({
+          fileName: buf.name,
+          direction: 'receive',
+          size: buf.size,
+          mimeType: buf.mimeType,
+          isZip: buf.isZip,
+          fileCount: buf.fileCount,
+          roomId: identityRef.current.deviceId,
+          peerDeviceName: buf.senderName,
+        });
+        triggerFileDownload(blobUrl, buf.name);
+      } else {
+        updateFileActivity(buf.id, {
+          status: 'transferring',
+          errorMessage: undefined,
+        });
+      }
+    },
+    [updateFileActivity]
+  );
+
+  const rejectIncomingFile = useCallback(
+    (id: string) => {
+      setIncomingFilePrompts((prev) => prev.filter((p) => p.id !== id));
+      cancelledIdsRef.current.add(id);
+      const buf = incomingRef.current.get(id);
+      if (buf) {
+        if (buf.completedData?.blobUrl) {
+          URL.revokeObjectURL(buf.completedData.blobUrl);
+          blobUrlsRef.current = blobUrlsRef.current.filter((u) => u !== buf.completedData!.blobUrl);
+        }
+        sendControl(getConnectionForPeer(buf.peerId), { type: 'file-cancel', id });
+        incomingRef.current.delete(id);
+      }
+      updateFileActivity(id, {
+        status: 'cancelled',
+        speedBps: 0,
+        etaSeconds: null,
+        errorMessage: 'Bạn đã từ chối nhận tệp',
+      });
+    },
+    [getConnectionForPeer, sendControl, updateFileActivity]
+  );
+
+  const renamePairedDevice = useCallback((peerId: string, nextName: string) => {
+    const cleaned = nextName.trim().slice(0, 40);
+    if (!cleaned) return;
+    setPairedDevices((prev) => {
+      const target = prev.find((d) => d.peerId === peerId);
+      if (!target) return prev;
+      const updated = upsertPairedDevice(prev, { ...target, name: cleaned });
+      pairedDevicesRef.current = updated;
+      return updated;
+    });
+    const slot = peerSlotsRef.current.get(peerId);
+    if (slot) {
+      slot.deviceName = cleaned;
+      if (activePeerIdRef.current === peerId) {
+        setRemoteDeviceName(cleaned);
+      }
+    }
+    onNotifyRef.current(`Đã đổi tên thành "${cleaned}"`, 'success');
+  }, []);
+
+  const togglePairedAutoAccept = useCallback((peerId: string) => {
+    setPairedDevices((prev) => {
+      const target = prev.find((d) => d.peerId === peerId);
+      if (!target) return prev;
+      const nextVal = !target.autoAccept;
+      const updated = upsertPairedDevice(prev, { ...target, autoAccept: nextVal });
+      pairedDevicesRef.current = updated;
+      onNotifyRef.current(
+        nextVal
+          ? `Đã bật tự động nhận file từ ${target.name}`
+          : `Đã tắt tự động nhận file từ ${target.name}`,
+        'info'
+      );
+      return updated;
+    });
+  }, []);
+
   const processSendQueue = useCallback(async () => {
     if (processingQueueRef.current) return;
     processingQueueRef.current = true;
@@ -1546,14 +1718,20 @@ export function usePeerTransfer({
     try {
       while (sendQueueRef.current.length > 0) {
         const job = sendQueueRef.current.shift()!;
-        const conn = getActiveConnection();
+        const conn = getConnectionForPeer(job.targetPeerId);
+        const targetLabel =
+          (job.targetPeerId &&
+            (peerSlotsRef.current.get(job.targetPeerId)?.deviceName ||
+              pairedDevicesRef.current.find((d) => d.peerId === job.targetPeerId)?.name)) ||
+          remoteDeviceNameRef.current ||
+          'Thiết bị đối tác';
 
         if (!conn || !conn.open) {
           updateFileActivity(job.id, {
             status: 'error',
             speedBps: 0,
             etaSeconds: null,
-            errorMessage: 'Chưa kết nối tới thiết bị nhận',
+            errorMessage: 'Thiết bị nhận đang ngoại tuyến',
           });
           continue;
         }
@@ -1697,7 +1875,7 @@ export function usePeerTransfer({
           completedAt: Date.now(),
         });
 
-        onNotifyRef.current(`Đã gửi xong: ${job.file.name}`, 'success');
+        onNotifyRef.current(`Đã gửi ${job.file.name} tới ${targetLabel}`, 'success');
 
         onTransferCompletedRef.current?.({
           fileName: job.file.name,
@@ -1707,20 +1885,23 @@ export function usePeerTransfer({
           isZip: job.isZip,
           fileCount: job.fileCount,
           roomId: identityRef.current.deviceId,
-          peerDeviceName: remoteDeviceNameRef.current || 'Thiết bị đối tác',
+          peerDeviceName: targetLabel,
         });
       }
     } finally {
       processingQueueRef.current = false;
       setIsSending(false);
     }
-  }, [getActiveConnection, sendControl, updateFileActivity]);
+  }, [getConnectionForPeer, sendControl, updateFileActivity]);
 
-  const sendFiles = useCallback(
-    (files: Array<{ file: File; isZip?: boolean; fileCount?: number }>) => {
-      const conn = getActiveConnection();
-      if (!conn || !conn.open) {
-        onNotifyRef.current('Hãy kết nối hai thiết bị trước khi gửi tệp.', 'error');
+  const sendFilesToPeer = useCallback(
+    (
+      targetPeerId: string | null | undefined,
+      files: Array<{ file: File; isZip?: boolean; fileCount?: number }>
+    ) => {
+      const resolvedPeerId = targetPeerId || activePeerIdRef.current;
+      const conn = getConnectionForPeer(resolvedPeerId);
+      if (!conn || !conn.open || !resolvedPeerId) {
         return false;
       }
 
@@ -1752,6 +1933,7 @@ export function usePeerTransfer({
         prependActivity(fileItem);
         sendQueueRef.current.push({
           id,
+          targetPeerId: resolvedPeerId,
           file: entry.file,
           isZip,
           fileCount,
@@ -1761,17 +1943,28 @@ export function usePeerTransfer({
       void processSendQueue();
       return true;
     },
-    [getActiveConnection, prependActivity, processSendQueue]
+    [getConnectionForPeer, prependActivity, processSendQueue]
   );
 
-  const sendTextMessage = useCallback(
-    (rawContent: string) => {
+  const sendFiles = useCallback(
+    (files: Array<{ file: File; isZip?: boolean; fileCount?: number }>) => {
+      const ok = sendFilesToPeer(activePeerIdRef.current, files);
+      if (!ok && files.length > 0) {
+        onNotifyRef.current('Hãy kết nối hai thiết bị trước khi gửi tệp.', 'error');
+      }
+      return ok;
+    },
+    [sendFilesToPeer]
+  );
+
+  const sendTextToPeer = useCallback(
+    (targetPeerId: string | null | undefined, rawContent: string) => {
       const content = rawContent.trim();
       if (!content) return false;
 
-      const conn = getActiveConnection();
-      if (!conn || !conn.open) {
-        onNotifyRef.current('Hãy kết nối hai thiết bị trước khi gửi tin nhắn.', 'error');
+      const resolvedPeerId = targetPeerId || activePeerIdRef.current;
+      const conn = getConnectionForPeer(resolvedPeerId);
+      if (!conn || !conn.open || !resolvedPeerId) {
         return false;
       }
 
@@ -1799,7 +1992,18 @@ export function usePeerTransfer({
       prependActivity(textItem);
       return true;
     },
-    [getActiveConnection, prependActivity, sendControl]
+    [getConnectionForPeer, prependActivity, sendControl]
+  );
+
+  const sendTextMessage = useCallback(
+    (rawContent: string) => {
+      const ok = sendTextToPeer(activePeerIdRef.current, rawContent);
+      if (!ok && rawContent.trim()) {
+        onNotifyRef.current('Hãy kết nối hai thiết bị trước khi gửi tin nhắn.', 'error');
+      }
+      return ok;
+    },
+    [sendTextToPeer]
   );
 
   const cancelTransfer = useCallback(
@@ -1871,6 +2075,9 @@ export function usePeerTransfer({
           reason: pendingAuthPrompt.reason,
         }
       : null,
+    incomingFilePrompt: incomingFilePrompts[0] ?? null,
+    acceptIncomingFile,
+    rejectIncomingFile,
     duplicateTabWarning,
     dismissDuplicateTabWarning: () => setDuplicateTabWarning(false),
     startAddDevicePairing,
@@ -1879,13 +2086,17 @@ export function usePeerTransfer({
     approvePendingAuth,
     rejectPendingAuth,
     selectActivePeer,
+    renamePairedDevice,
+    togglePairedAutoAccept,
     removePaired,
     reconnectPeerNow: (peerId: string) => dialPairedPeer(peerId, true),
     connectToRoom,
     disconnectCurrent,
     regenerateRoom,
     sendFiles,
+    sendFilesToPeer,
     sendTextMessage,
+    sendTextToPeer,
     cancelTransfer,
     clearHistory,
     wipeAllSession,

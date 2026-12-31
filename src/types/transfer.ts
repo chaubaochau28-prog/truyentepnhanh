@@ -96,6 +96,16 @@ export interface PendingAuthPrompt {
   reason: 'unknown' | 'token_mismatch';
 }
 
+export interface IncomingFilePrompt {
+  id: string;
+  peerId: string;
+  senderName: string;
+  fileName: string;
+  size: number;
+  isZip: boolean;
+  fileCount: number;
+}
+
 // Wire protocol control messages (sent as UTF-8 JSON strings in raw DataChannel mode)
 export type ControlMessage =
   | {

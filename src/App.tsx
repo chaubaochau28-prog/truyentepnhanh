@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import { Header } from './components/Header';
+import { PairedDevicesBar } from './components/PairedDevicesBar';
 import { PairedDevicesPanel } from './components/PairedDevicesPanel';
 import { ConnectionPanel } from './components/ConnectionPanel';
 import { LanDiscoveryCard } from './components/LanDiscoveryCard';
@@ -21,9 +22,11 @@ import { useLanDiscovery } from './hooks/useLanDiscovery';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { FIREBASE_PROJECT_ID } from './lib/firebase';
 import { packFilesToZip } from './utils/fileScanner';
+import { formatBytes } from './utils/format';
 import type {
   IncomingPairRequest,
   LanPeer,
+  PairedDevice,
   StagedBatch,
   ZipProgressState,
 } from './types/transfer';
@@ -67,6 +70,7 @@ export default function App() {
   const [stagedBatch, setStagedBatch] = useState<StagedBatch | null>(null);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [incomingRequest, setIncomingRequest] = useState<IncomingPairRequest | null>(null);
+  const [offlineSendNotice, setOfflineSendNotice] = useState<PairedDevice | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isOnline = useOnlineStatus();
@@ -136,6 +140,9 @@ export default function App() {
     activePeerId,
     pairingSession,
     pendingAuthPrompt,
+    incomingFilePrompt,
+    acceptIncomingFile,
+    rejectIncomingFile,
     duplicateTabWarning,
     dismissDuplicateTabWarning,
     startAddDevicePairing,
@@ -144,13 +151,17 @@ export default function App() {
     approvePendingAuth,
     rejectPendingAuth,
     selectActivePeer,
+    renamePairedDevice,
+    togglePairedAutoAccept,
     removePaired,
     reconnectPeerNow,
     connectToRoom,
     disconnectCurrent,
     regenerateRoom,
     sendFiles,
+    sendFilesToPeer,
     sendTextMessage,
+    sendTextToPeer,
     cancelTransfer,
     clearHistory,
     wipeAllSession,
@@ -233,8 +244,26 @@ export default function App() {
       item.kind === 'file' && (item.status === 'transferring' || item.status === 'queued')
   );
 
+  // Clear offline banner automatically once that device reconnects
+  useEffect(() => {
+    if (offlineSendNotice && onlinePeerIds.includes(offlineSendNotice.peerId)) {
+      setOfflineSendNotice(null);
+    }
+  }, [offlineSendNotice, onlinePeerIds]);
+
+  const handleOfflinePeerAttempt = useCallback(
+    (device: PairedDevice) => {
+      setOfflineSendNotice(device);
+      notify(
+        `Thiết bị ${device.name} đang ngoại tuyến. Hãy mở 2CDrop trên máy đó để nhận`,
+        'info'
+      );
+    },
+    [notify]
+  );
+
   const zipAndSendBatch = useCallback(
-    async (batch: StagedBatch) => {
+    async (batch: StagedBatch, targetPeerId?: string | null) => {
       if (batch.files.length === 0) return;
 
       const label = batch.hasFolder
@@ -265,13 +294,23 @@ export default function App() {
         setZipProgress(INITIAL_ZIP_STATE);
         setStagedBatch(null);
 
-        sendFiles([
-          {
-            file: result.file,
-            isZip: true,
-            fileCount: result.fileCount,
-          },
-        ]);
+        if (targetPeerId) {
+          sendFilesToPeer(targetPeerId, [
+            {
+              file: result.file,
+              isZip: true,
+              fileCount: result.fileCount,
+            },
+          ]);
+        } else {
+          sendFiles([
+            {
+              file: result.file,
+              isZip: true,
+              fileCount: result.fileCount,
+            },
+          ]);
+        }
       } catch (err) {
         setZipProgress(INITIAL_ZIP_STATE);
         notify(
@@ -282,8 +321,122 @@ export default function App() {
         );
       }
     },
-    [notify, sendFiles]
+    [notify, sendFiles, sendFilesToPeer]
   );
+
+  const handleSendBatchToPeer = useCallback(
+    (targetPeerId: string, batch: StagedBatch) => {
+      if (batch.files.length === 0) return;
+      if (!onlinePeerIds.includes(targetPeerId)) {
+        const target = pairedDevices.find((d) => d.peerId === targetPeerId);
+        if (target) handleOfflinePeerAttempt(target);
+        return;
+      }
+
+      if (batch.hasFolder) {
+        void zipAndSendBatch(batch, targetPeerId);
+        return;
+      }
+
+      sendFilesToPeer(
+        targetPeerId,
+        batch.files.map((item) => ({ file: item.file, isZip: false, fileCount: 1 }))
+      );
+      setStagedBatch(null);
+    },
+    [handleOfflinePeerAttempt, onlinePeerIds, pairedDevices, sendFilesToPeer, zipAndSendBatch]
+  );
+
+  // Global Ctrl + V instant paste send (images/screenshots, files, or text)
+  useEffect(() => {
+    const handlePaste = (e: ClipboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      const isEditable =
+        targetEl &&
+        (targetEl.tagName === 'INPUT' ||
+          targetEl.tagName === 'TEXTAREA' ||
+          targetEl.isContentEditable);
+
+      const clipboard = e.clipboardData;
+      if (!clipboard) return;
+
+      const items = Array.from(clipboard.items || []);
+      const pastedFiles: File[] = [];
+      for (const item of items) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) {
+            if (/^image\//i.test(f.type) && (!f.name || f.name === 'image.png')) {
+              const stamp = new Date();
+              const pad = (n: number) => String(n).padStart(2, '0');
+              const ext = f.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+              const renamed = new File(
+                [f],
+                `anh-chup-${pad(stamp.getHours())}${pad(stamp.getMinutes())}${pad(stamp.getSeconds())}.${ext}`,
+                { type: f.type, lastModified: Date.now() }
+              );
+              pastedFiles.push(renamed);
+            } else {
+              pastedFiles.push(f);
+            }
+          }
+        }
+      }
+
+      // Allow normal paste inside text inputs when no file/image is pasted
+      if (isEditable && pastedFiles.length === 0) return;
+
+      // Determine target peer: active online peer, or the sole online peer
+      const targetPeerId =
+        activePeerId && onlinePeerIds.includes(activePeerId)
+          ? activePeerId
+          : onlinePeerIds.length === 1
+            ? onlinePeerIds[0]
+            : null;
+
+      if (!targetPeerId) return;
+
+      const targetName =
+        pairedDevices.find((d) => d.peerId === targetPeerId)?.name ||
+        remoteDeviceName ||
+        'thiết bị đang nối';
+
+      if (pastedFiles.length > 0) {
+        e.preventDefault();
+        sendFilesToPeer(
+          targetPeerId,
+          pastedFiles.map((file) => ({ file, isZip: false, fileCount: 1 }))
+        );
+        notify(
+          pastedFiles.length === 1
+            ? `Đang gửi nhanh ${pastedFiles[0].name} tới ${targetName}`
+            : `Đang gửi nhanh ${pastedFiles.length} file tới ${targetName}`,
+          'info'
+        );
+        return;
+      }
+
+      const pastedText = clipboard.getData('text/plain').trim();
+      if (pastedText && !isEditable) {
+        e.preventDefault();
+        const ok = sendTextToPeer(targetPeerId, pastedText);
+        if (ok) {
+          notify(`Đã gửi nhanh văn bản tới ${targetName}`, 'success');
+        }
+      }
+    };
+
+    window.addEventListener('paste', handlePaste);
+    return () => window.removeEventListener('paste', handlePaste);
+  }, [
+    activePeerId,
+    notify,
+    onlinePeerIds,
+    pairedDevices,
+    remoteDeviceName,
+    sendFilesToPeer,
+    sendTextToPeer,
+  ]);
 
   const handleDirectBatch = useCallback(
     (batch: StagedBatch) => {
@@ -487,23 +640,98 @@ export default function App() {
           </div>
         )}
 
+        {/* Prominent Paired Devices Hero Strip (Top of Page) */}
+        <PairedDevicesBar
+          pairedDevices={pairedDevices}
+          onlinePeerIds={onlinePeerIds}
+          connectingPeerIds={connectingPeerIds}
+          activePeerId={activePeerId}
+          onSelectPeer={selectActivePeer}
+          onRenamePeer={renamePairedDevice}
+          onToggleAutoAccept={togglePairedAutoAccept}
+          onRemovePeer={removePaired}
+          onReconnectPeer={reconnectPeerNow}
+          onSendBatchToPeer={handleSendBatchToPeer}
+          onOfflineAttempt={handleOfflinePeerAttempt}
+        />
+
+        {/* Offline Target Device Notice with Instant Retry */}
+        {offlineSendNotice && (
+          <div className="mb-6 rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50/90 dark:bg-amber-950/40 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-sm text-amber-950 dark:text-amber-100">
+              <AlertCircle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                Thiết bị <strong className="font-semibold">{offlineSendNotice.name}</strong> đang ngoại tuyến. Hãy mở 2CDrop trên máy đó để nhận.
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  reconnectPeerNow(offlineSendNotice.peerId);
+                  notify(`Đang thử kết nối lại với ${offlineSendNotice.name}...`, 'info');
+                }}
+                className="min-h-[38px] px-4 rounded-lg bg-[#0F62FE] dark:bg-[#4589FF] hover:bg-[#0353E9] text-white text-xs font-medium cursor-pointer"
+              >
+                Thử kết nối lại ngay
+              </button>
+              <button
+                type="button"
+                onClick={() => setOfflineSendNotice(null)}
+                aria-label="Đóng thông báo"
+                className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-[#121721] text-amber-900 dark:text-amber-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Incoming File Consent Dialog Banner (shown only when autoAccept is disabled for sender) */}
+        {incomingFilePrompt && (
+          <div className="mb-6 rounded-2xl border border-[#0F62FE]/45 dark:border-[#4589FF]/50 bg-[#0F62FE]/[0.06] dark:bg-[#4589FF]/[0.12] px-4 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+            <div className="text-sm text-slate-900 dark:text-slate-100 leading-relaxed">
+              <strong className="font-semibold">{incomingFilePrompt.senderName}</strong> muốn gửi{' '}
+              <strong className="font-semibold">{incomingFilePrompt.fileName}</strong>{' '}
+              <span className="font-mono text-xs text-slate-600 dark:text-slate-300">
+                ({formatBytes(incomingFilePrompt.size)}
+                {incomingFilePrompt.isZip && incomingFilePrompt.fileCount > 1
+                  ? ` · ${incomingFilePrompt.fileCount} file`
+                  : ''}
+                )
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => acceptIncomingFile(incomingFilePrompt.id)}
+                className="min-h-[38px] px-4 rounded-lg bg-[#0F62FE] dark:bg-[#4589FF] hover:bg-[#0353E9] text-white text-xs font-medium cursor-pointer"
+              >
+                Chấp nhận
+              </button>
+              <button
+                type="button"
+                onClick={() => rejectIncomingFile(incomingFilePrompt.id)}
+                className="min-h-[38px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#121721] text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                Từ chối
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left Column: Persistent Pairing + Quick Connection + LAN Discovery */}
           <div className="lg:col-span-4 flex flex-col gap-6 lg:sticky lg:top-24">
             <PairedDevicesPanel
               identity={identity}
-              pairedDevices={pairedDevices}
-              onlinePeerIds={onlinePeerIds}
-              connectingPeerIds={connectingPeerIds}
-              activePeerId={activePeerId}
+              hasPairedDevices={pairedDevices.length > 0}
+              hasOnlinePeer={onlinePeerIds.length > 0}
               pairingSession={pairingSession}
               onUpdateDeviceName={handleUpdateDeviceName}
               onStartPairing={startAddDevicePairing}
               onCancelPairing={cancelAddDevicePairing}
               onOpenScanner={() => setScannerOpen(true)}
-              onSelectPeer={selectActivePeer}
-              onReconnectPeer={reconnectPeerNow}
-              onRemovePeer={removePaired}
               onCopySuccess={(label) => notify(label, 'success')}
             />
 
