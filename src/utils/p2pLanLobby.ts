@@ -203,7 +203,7 @@ class SingleNetworkLobby {
         debug: 0 as const,
         config: {
           iceServers: ICE_SERVERS,
-          iceCandidatePoolSize: 4,
+          iceCandidatePoolSize: 1,
         },
       };
       peer = desiredId ? new Peer(desiredId, peerOptions) : new Peer(peerOptions);

@@ -129,6 +129,13 @@ export function PairedDevicesPanel({
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
             Quét mã QR 1 lần để ghép đôi — những lần sau mở web sẽ tự kết nối lại.
           </p>
+          {typeof navigator !== 'undefined' &&
+            (/iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+              (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1)) && (
+              <p className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                Trên iPhone/iPad: luôn mở bằng cùng 1 trình duyệt (Safari, không Ẩn danh) để giữ ghép đôi. Nếu thêm ra Màn hình chính, cần quét QR 1 lần trên biểu tượng đó.
+              </p>
+            )}
         </div>
       </div>
 
