@@ -202,7 +202,9 @@ function sanitizeClientHints(raw: unknown): string[] {
 
 function sanitizeRoomId(raw: unknown): string {
   if (typeof raw !== 'string') return '';
-  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const trimmed = raw.trim();
+  if (/^2cdrop-[A-Za-z0-9_-]{6,24}$/.test(trimmed)) return trimmed;
+  const cleaned = trimmed.toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (cleaned.length < 4 || cleaned.length > 12) return '';
   return cleaned;
 }

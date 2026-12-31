@@ -1,5 +1,4 @@
 import { useState, type FormEvent } from 'react';
-import { QRCodeSVG } from 'qrcode.react';
 import {
   AlertCircle,
   Camera,
@@ -76,40 +75,49 @@ export function ConnectionPanel({
     }
   };
 
+  const normalizeManualInput = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (/^2cdrop-/i.test(trimmed)) {
+      return trimmed.replace(/^2cdrop-/i, '2cdrop-').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32);
+    }
+    return normalizeRoomId(trimmed);
+  };
+
   const handleJoinSubmit = (e: FormEvent) => {
     e.preventDefault();
-    const cleaned = normalizeRoomId(manualCode);
-    if (!cleaned) return;
+    const cleaned = normalizeManualInput(manualCode);
+    if (!cleaned || cleaned.length < 4) return;
     onConnectRoom(cleaned);
     setManualCode('');
   };
 
   const isConnected = connectionState === 'connected';
   const isConnecting = connectionState === 'connecting' || connectionState === 'initializing';
+  const isLongId = roomId.startsWith('2cdrop-');
 
   return (
     <section
-      aria-label="Kết nối thiết bị"
+      aria-label="Kết nối nhanh"
       className="bg-white dark:bg-[#121721] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 flex flex-col gap-5"
     >
       {/* Connection State Header */}
       <div className="flex items-start justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-            Kết nối thiết bị
+            Trạng thái kết nối
           </h2>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
             {isConnected
-              ? `Đang ghép nối với ${remoteDeviceName || 'thiết bị kia'}`
-              : 'Quét mã QR hoặc nhập mã phòng để bắt đầu truyền trực tiếp.'}
+              ? `Đang kết nối trực tiếp với ${remoteDeviceName || 'thiết bị kia'}`
+              : 'Dùng mục Thiết bị đã ghép đôi để quét QR hoặc nhập mã thiết bị bên dưới.'}
           </p>
         </div>
 
         <button
           type="button"
           onClick={onRegenerateRoom}
-          title="Tạo mã phòng mới"
-          aria-label="Tạo mã phòng mới"
+          title="Khởi động lại kết nối"
+          aria-label="Khởi động lại kết nối"
           className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
         >
           <RefreshCw className={`w-4 h-4 ${connectionState === 'initializing' ? 'animate-spin' : ''}`} />
@@ -127,11 +135,9 @@ export function ConnectionPanel({
               <div className="text-sm font-semibold text-emerald-900 dark:text-emerald-200 truncate">
                 Đã kết nối P2P trực tiếp
               </div>
-              <div className="text-xs text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5 mt-0.5">
+              <div className="text-xs text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5 mt-0.5 min-w-0">
                 <Smartphone className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">{remoteDeviceName || 'Thiết bị đối tác'}</span>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums">Phòng {roomId}</span>
               </div>
             </div>
           </div>
@@ -147,76 +153,61 @@ export function ConnectionPanel({
         </div>
       ) : (
         <>
-          {/* QR Code Surface (always crisp white for reliable phone camera scan) */}
-          <div className="flex flex-col items-center gap-4 py-1">
-            <div className="p-2.5 rounded-2xl bg-white border border-slate-200 shadow-xs flex items-center justify-center min-h-[212px] min-w-[212px]">
-              {shareUrl && isHostMode ? (
-                <QRCodeSVG
-                  value={shareUrl}
-                  size={192}
-                  level="L"
-                  includeMargin={true}
-                  fgColor="#000000"
-                  bgColor="#FFFFFF"
-                />
+          {/* Compact status + copy ID/link row */}
+          <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E14] border border-slate-200/80 dark:border-slate-800 p-3.5 flex flex-col gap-3">
+            <div className="flex items-center gap-2.5 text-xs text-slate-600 dark:text-slate-300">
+              {isConnecting ? (
+                <Loader2 className="w-4 h-4 animate-spin text-[#0F62FE] shrink-0" />
               ) : (
-                <div className="flex flex-col items-center gap-2 text-slate-500 text-sm">
-                  {isConnecting ? (
-                    <>
-                      <Loader2 className="w-6 h-6 animate-spin text-[#0F62FE]" />
-                      <span>{connectionState === 'initializing' ? 'Đang tạo phòng...' : 'Đang bắt tay...'}</span>
-                    </>
-                  ) : (
-                    <>
-                      <AlertCircle className="w-6 h-6 text-rose-500" />
-                      <span className="text-center max-w-[160px]">
-                        {isHostMode ? 'Chưa thể tạo mã QR' : `Phòng ${roomId}`}
-                      </span>
-                    </>
-                  )}
-                </div>
+                <Wifi className="w-4 h-4 text-slate-400 shrink-0" />
               )}
+              <span className="truncate">
+                {connectionState === 'waiting' && 'Sẵn sàng nhận kết nối trực tiếp'}
+                {connectionState === 'connecting' && `Đang kết nối tới ${roomId}...`}
+                {connectionState === 'disconnected' && 'Phiên kết nối đã kết thúc.'}
+                {connectionState === 'initializing' && 'Đang mở kết nối WebRTC...'}
+              </span>
             </div>
 
-            {/* Room ID + Quick Copy */}
-            <div className="w-full flex flex-col items-center gap-2">
-              <div className="text-xs text-slate-500 dark:text-slate-400">
-                Mã phòng hiện tại
+            {!isHostMode && roomId && (
+              <div
+                className={`font-mono text-slate-900 dark:text-slate-100 select-all break-all ${
+                  isLongId ? 'text-xs font-medium' : 'text-sm font-semibold tracking-wider'
+                }`}
+              >
+                {roomId}
               </div>
-              <div className="font-mono tabular-nums text-2xl font-semibold tracking-[0.18em] text-slate-900 dark:text-slate-100 select-all">
-                {roomId || '------'}
-              </div>
+            )}
 
-              <div className="w-full grid grid-cols-2 gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => handleCopy(roomId, 'id')}
-                  disabled={!roomId}
-                  className="min-h-[42px] px-3 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
-                >
-                  {copiedId ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
-                  {copiedId ? 'Đã chép' : 'Chép mã'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleCopy(shareUrl, 'link')}
-                  disabled={!shareUrl}
-                  className="min-h-[42px] px-3 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
-                >
-                  {copiedLink ? <Check className="w-4 h-4 text-emerald-600" /> : <Link2 className="w-4 h-4" />}
-                  {copiedLink ? 'Đã chép' : 'Chép link'}
-                </button>
-              </div>
-
+            <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={onOpenScanner}
-                className="w-full min-h-[42px] px-4 inline-flex items-center justify-center gap-2 rounded-lg bg-[#0F62FE] dark:bg-[#4589FF] hover:bg-[#0353E9] dark:hover:bg-[#5E9CFF] text-white text-sm font-medium transition-colors whitespace-nowrap cursor-pointer"
+                onClick={() => handleCopy(roomId, 'id')}
+                disabled={!roomId}
+                className="min-h-[38px] px-3 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#121721] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
               >
-                <Camera className="w-4 h-4 shrink-0" />
-                Quét mã QR bằng máy ảnh
+                {copiedId ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedId ? 'Đã chép' : 'Chép mã'}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleCopy(shareUrl, 'link')}
+                disabled={!shareUrl}
+                className="min-h-[38px] px-3 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#121721] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Link2 className="w-3.5 h-3.5" />}
+                {copiedLink ? 'Đã chép' : 'Chép link'}
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={onOpenScanner}
+              className="w-full min-h-[38px] px-4 inline-flex items-center justify-center gap-2 rounded-lg border border-[#0F62FE]/30 dark:border-[#4589FF]/40 text-[#0F62FE] dark:text-[#4589FF] hover:bg-[#0F62FE]/5 dark:hover:bg-[#4589FF]/10 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Camera className="w-3.5 h-3.5 shrink-0" />
+              Quét mã QR bằng máy ảnh
+            </button>
           </div>
 
           {/* Inline Error Message */}
@@ -227,33 +218,32 @@ export function ConnectionPanel({
             </div>
           )}
 
-          {/* Status line (mobile visible too) */}
-          <div className="text-center text-xs text-slate-500 dark:text-slate-400">
-            {connectionState === 'waiting' && 'Đang chờ thiết bị kia quét mã QR hoặc nhập mã...'}
-            {connectionState === 'connecting' && `Đang kết nối tới phòng ${roomId}...`}
-            {connectionState === 'disconnected' && 'Phiên kết nối đã kết thúc. Bạn có thể kết nối lại.'}
-            {connectionState === 'initializing' && 'Đang mở kết nối WebRTC trên trình duyệt...'}
-          </div>
-
           {/* Manual Join Form */}
           <div className="border-t border-slate-200/80 dark:border-slate-800 pt-4">
             <label
               htmlFor="manual-room-input"
               className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-2"
             >
-              Hoặc nhập mã phòng thiết bị kia
+              Hoặc nhập mã thiết bị / mã phòng
             </label>
             <form onSubmit={handleJoinSubmit} className="flex items-center gap-2">
               <input
                 id="manual-room-input"
                 type="text"
                 value={manualCode}
-                onChange={(e) => setManualCode(normalizeRoomId(e.target.value))}
-                placeholder="VD: AB12CD"
-                maxLength={12}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val.trim().toLowerCase().startsWith('2cdrop') || val.includes('-')) {
+                    setManualCode(val.replace(/\s+/g, '').slice(0, 32));
+                  } else {
+                    setManualCode(val.trim().slice(0, 32));
+                  }
+                }}
+                placeholder="VD: 2cdrop-xxxx hoặc AB12CD"
+                maxLength={32}
                 autoComplete="off"
                 spellCheck={false}
-                className="flex-1 min-w-0 min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0E14] font-mono text-sm uppercase tracking-wider text-slate-900 dark:text-slate-100 placeholder:text-slate-400 placeholder:normal-case placeholder:tracking-normal"
+                className="flex-1 min-w-0 min-h-[42px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0E14] font-mono text-xs sm:text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
               />
               <button
                 type="submit"

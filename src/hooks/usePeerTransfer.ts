@@ -5,17 +5,32 @@ import type {
   CompletedTransferPayload,
   ConnectionState,
   ControlMessage,
+  DeviceIdentity,
   FileTransferItem,
+  PairedDevice,
+  PairingPinSession,
+  PendingAuthPrompt,
   TextMessageItem,
 } from '../types/transfer';
 import {
   PEER_PREFIX,
   createTransferId,
-  detectDeviceName,
-  generateRoomId,
   normalizeRoomId,
   triggerFileDownload,
 } from '../utils/format';
+import {
+  PAIRING_PIN_TTL_MS,
+  TAB_LOCK_CHANNEL_NAME,
+  buildPairUrl,
+  cleanPairParamsFromUrl,
+  generatePairingPin,
+  generateTrustToken,
+  loadOrCreateIdentity,
+  loadPairedDevices,
+  removePairedDevice,
+  saveIdentity,
+  upsertPairedDevice,
+} from '../utils/pairingStore';
 
 const CHUNK_SIZE = 128 * 1024; // 128 KB per WebRTC chunk
 const HIGH_WATER_MARK = 1024 * 1024; // 1 MB buffer ceiling
@@ -24,9 +39,16 @@ const HEADER_ID_BYTES = 36; // Fixed ASCII UUID length
 const HEADER_TOTAL_BYTES = HEADER_ID_BYTES + 4; // + 4-byte uint32 chunkIndex
 const UI_UPDATE_INTERVAL_MS = 100;
 
+const HEARTBEAT_INTERVAL_MS = 15000;
+const HEARTBEAT_TIMEOUT_MS = 5000;
+const BACKOFF_DELAYS_MS = [2000, 5000, 10000, 20000, 30000];
+const MAX_ID_COLLISION_RETRIES = 3;
+const ID_COLLISION_RETRY_DELAY_MS = 1500;
+
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
 interface QueuedSend {
@@ -52,6 +74,23 @@ interface IncomingBuffer {
   lastSampleBytes: number;
   smoothedSpeed: number;
   lastUiUpdate: number;
+}
+
+interface PeerSlot {
+  conn: DataConnection;
+  remoteId: string;
+  deviceName: string;
+  deviceType: 'desktop' | 'mobile';
+  purpose: 'auth' | 'pair';
+  authenticated: boolean;
+  heartbeatTimer: ReturnType<typeof setInterval> | null;
+  pongTimer: ReturnType<typeof setTimeout> | null;
+  awaitingPong: boolean;
+  pairPin?: string;
+}
+
+interface PendingAuthInternal extends PendingAuthPrompt {
+  slotKey: string;
 }
 
 interface UsePeerTransferOptions {
@@ -137,13 +176,32 @@ function waitForBufferDrain(
   });
 }
 
+function normalizeDialTarget(rawTarget: string): string {
+  const trimmed = rawTarget.trim();
+  if (trimmed.startsWith('2cdrop-') || trimmed.startsWith(PEER_PREFIX)) {
+    return trimmed;
+  }
+  const normalized = normalizeRoomId(trimmed);
+  if (normalized.length >= 4 && normalized.length <= 12) {
+    return `${PEER_PREFIX}${normalized}`;
+  }
+  return trimmed;
+}
+
 export function usePeerTransfer({
   autoDownload,
   onNotify,
   onTransferCompleted,
 }: UsePeerTransferOptions) {
-  const [roomId, setRoomId] = useState<string>('');
-  const [isHostMode, setIsHostMode] = useState<boolean>(true);
+  const [identity, setIdentity] = useState<DeviceIdentity>(() => loadOrCreateIdentity());
+  const [pairedDevices, setPairedDevices] = useState<PairedDevice[]>(() => loadPairedDevices());
+  const [onlinePeerIds, setOnlinePeerIds] = useState<string[]>([]);
+  const [connectingPeerIds, setConnectingPeerIds] = useState<string[]>([]);
+  const [activePeerId, setActivePeerId] = useState<string | null>(null);
+  const [pairingSession, setPairingSession] = useState<PairingPinSession | null>(null);
+  const [pendingAuthPrompt, setPendingAuthPrompt] = useState<PendingAuthInternal | null>(null);
+  const [duplicateTabWarning, setDuplicateTabWarning] = useState<boolean>(false);
+
   const [connectionState, setConnectionState] = useState<ConnectionState>('initializing');
   const [remoteDeviceName, setRemoteDeviceName] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -151,20 +209,43 @@ export function usePeerTransfer({
   const [isSending, setIsSending] = useState<boolean>(false);
 
   const peerRef = useRef<Peer | null>(null);
-  const connRef = useRef<DataConnection | null>(null);
+  const peerSlotsRef = useRef<Map<string, PeerSlot>>(new Map());
+  const pendingAuthSlotsRef = useRef<Map<string, PeerSlot>>(new Map());
+  const activePeerIdRef = useRef<string | null>(null);
+  const identityRef = useRef<DeviceIdentity>(identity);
+  const pairedDevicesRef = useRef<PairedDevice[]>(pairedDevices);
+  const pairingSessionRef = useRef<PairingPinSession | null>(pairingSession);
   const autoDownloadRef = useRef(autoDownload);
   const onNotifyRef = useRef(onNotify);
   const onTransferCompletedRef = useRef(onTransferCompleted);
-  const roomIdRef = useRef<string>('');
   const remoteDeviceNameRef = useRef<string | null>(null);
   const sendQueueRef = useRef<QueuedSend[]>([]);
   const processingQueueRef = useRef(false);
   const cancelledIdsRef = useRef<Set<string>>(new Set());
   const incomingRef = useRef<Map<string, IncomingBuffer>>(new Map());
   const blobUrlsRef = useRef<string[]>([]);
-  const heartbeatRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const backoffAttemptsRef = useRef<Map<string, number>>(new Map());
+  const reconnectTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const connectingSetRef = useRef<Set<string>>(new Set());
+  const idCollisionRetriesRef = useRef(0);
+  const idRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pairPinExpiryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingUrlPairRef = useRef<{ pairId: string; pin: string } | null>(null);
+  const pendingUrlRoomRef = useRef<string | null>(null);
+  const manualDisconnectRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
-  const localDeviceNameRef = useRef(detectDeviceName());
+
+  useEffect(() => {
+    identityRef.current = identity;
+  }, [identity]);
+
+  useEffect(() => {
+    pairedDevicesRef.current = pairedDevices;
+  }, [pairedDevices]);
+
+  useEffect(() => {
+    pairingSessionRef.current = pairingSession;
+  }, [pairingSession]);
 
   useEffect(() => {
     autoDownloadRef.current = autoDownload;
@@ -179,18 +260,92 @@ export function usePeerTransfer({
   }, [onTransferCompleted]);
 
   useEffect(() => {
-    roomIdRef.current = roomId;
-  }, [roomId]);
+    activePeerIdRef.current = activePeerId;
+  }, [activePeerId]);
 
   useEffect(() => {
     remoteDeviceNameRef.current = remoteDeviceName;
   }, [remoteDeviceName]);
 
-  const stopHeartbeat = useCallback(() => {
-    if (heartbeatRef.current) {
-      clearInterval(heartbeatRef.current);
-      heartbeatRef.current = null;
+  // Tab lock warning via BroadcastChannel('2cdrop_tab_lock')
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const tabId = createTransferId();
+    const channel = new BroadcastChannel(TAB_LOCK_CHANNEL_NAME);
+
+    channel.onmessage = (event) => {
+      const data = event.data as { type?: string; tabId?: string } | null;
+      if (!data || data.tabId === tabId) return;
+      if (data.type === 'TAB_PING') {
+        channel.postMessage({ type: 'TAB_EXISTS', tabId });
+        setDuplicateTabWarning(true);
+      } else if (data.type === 'TAB_EXISTS') {
+        setDuplicateTabWarning(true);
+      }
+    };
+
+    channel.postMessage({ type: 'TAB_PING', tabId });
+
+    return () => {
+      channel.close();
+    };
+  }, []);
+
+  const syncOnlineState = useCallback(() => {
+    const onlineIds: string[] = [];
+    peerSlotsRef.current.forEach((slot, id) => {
+      if (slot.authenticated && slot.conn.open) {
+        onlineIds.push(id);
+      }
+    });
+    setOnlinePeerIds(onlineIds);
+    setConnectingPeerIds(Array.from(connectingSetRef.current));
+
+    const currentActive = activePeerIdRef.current;
+    if (currentActive && onlineIds.includes(currentActive)) {
+      const activeSlot = peerSlotsRef.current.get(currentActive);
+      setConnectionState('connected');
+      setRemoteDeviceName(activeSlot?.deviceName || 'Thiết bị kết nối');
+    } else if (onlineIds.length > 0) {
+      const nextId = onlineIds[0];
+      const nextSlot = peerSlotsRef.current.get(nextId);
+      activePeerIdRef.current = nextId;
+      setActivePeerId(nextId);
+      setConnectionState('connected');
+      setRemoteDeviceName(nextSlot?.deviceName || 'Thiết bị kết nối');
+    } else {
+      activePeerIdRef.current = null;
+      setActivePeerId(null);
+      setRemoteDeviceName(null);
+      if (peerRef.current && peerRef.current.open) {
+        setConnectionState(connectingSetRef.current.size > 0 ? 'connecting' : 'waiting');
+      }
     }
+  }, []);
+
+  const stopSlotTimers = useCallback((slot: PeerSlot) => {
+    if (slot.heartbeatTimer) {
+      clearInterval(slot.heartbeatTimer);
+      slot.heartbeatTimer = null;
+    }
+    if (slot.pongTimer) {
+      clearTimeout(slot.pongTimer);
+      slot.pongTimer = null;
+    }
+    slot.awaitingPong = false;
+  }, []);
+
+  const clearReconnectTimer = useCallback((peerId: string) => {
+    const existing = reconnectTimersRef.current.get(peerId);
+    if (existing) {
+      clearTimeout(existing);
+      reconnectTimersRef.current.delete(peerId);
+    }
+  }, []);
+
+  const clearAllReconnectTimers = useCallback(() => {
+    reconnectTimersRef.current.forEach((timer) => clearTimeout(timer));
+    reconnectTimersRef.current.clear();
   }, []);
 
   const sendControl = useCallback((conn: DataConnection | null, msg: ControlMessage) => {
@@ -201,6 +356,16 @@ export function usePeerTransfer({
     } catch {
       return false;
     }
+  }, []);
+
+  const getActiveConnection = useCallback((): DataConnection | null => {
+    const id = activePeerIdRef.current;
+    if (!id) return null;
+    const slot = peerSlotsRef.current.get(id);
+    if (slot && slot.authenticated && slot.conn.open) {
+      return slot.conn;
+    }
+    return null;
   }, []);
 
   const updateFileActivity = useCallback(
@@ -224,18 +389,301 @@ export function usePeerTransfer({
     });
   }, []);
 
+  const persistPairedList = useCallback((entry: PairedDevice) => {
+    setPairedDevices((prev) => {
+      const updated = upsertPairedDevice(prev, entry);
+      pairedDevicesRef.current = updated;
+      return updated;
+    });
+  }, []);
+
+  const clearPairingSession = useCallback(() => {
+    if (pairPinExpiryTimerRef.current) {
+      clearTimeout(pairPinExpiryTimerRef.current);
+      pairPinExpiryTimerRef.current = null;
+    }
+    setPairingSession(null);
+    pairingSessionRef.current = null;
+  }, []);
+
+  const startSlotHeartbeat = useCallback(
+    (slot: PeerSlot) => {
+      stopSlotTimers(slot);
+      slot.heartbeatTimer = setInterval(() => {
+        if (!mountedRef.current || !slot.conn.open || !slot.authenticated) {
+          stopSlotTimers(slot);
+          return;
+        }
+        slot.awaitingPong = true;
+        sendControl(slot.conn, { type: 'PING' });
+        if (slot.pongTimer) clearTimeout(slot.pongTimer);
+        slot.pongTimer = setTimeout(() => {
+          if (slot.awaitingPong) {
+            stopSlotTimers(slot);
+            try {
+              slot.conn.close();
+            } catch {
+              // Ignore close error; onClose handles Offline transition & reconnect
+            }
+          }
+        }, HEARTBEAT_TIMEOUT_MS);
+      }, HEARTBEAT_INTERVAL_MS);
+    },
+    [sendControl, stopSlotTimers]
+  );
+
+  const scheduleReconnectRef = useRef<(peerId: string) => void>(() => {});
+  const dialPairedPeerRef = useRef<(peerId: string, resetBackoff?: boolean) => void>(() => {});
+
+  const markSlotAuthenticated = useCallback(
+    (slot: PeerSlot, deviceName: string, deviceType: 'desktop' | 'mobile') => {
+      slot.authenticated = true;
+      slot.deviceName = deviceName || slot.deviceName;
+      slot.deviceType = deviceType;
+      connectingSetRef.current.delete(slot.remoteId);
+      clearReconnectTimer(slot.remoteId);
+      backoffAttemptsRef.current.set(slot.remoteId, 0);
+      manualDisconnectRef.current.delete(slot.remoteId);
+
+      // Deduplicate any previous open connection for the exact same remote peerId
+      const existing = peerSlotsRef.current.get(slot.remoteId);
+      if (existing && existing !== slot) {
+        stopSlotTimers(existing);
+        try {
+          existing.conn.close();
+        } catch {
+          // Ignore
+        }
+      }
+      peerSlotsRef.current.set(slot.remoteId, slot);
+
+      const dc = getUnderlyingDataChannel(slot.conn);
+      if (dc) {
+        try {
+          dc.binaryType = 'arraybuffer';
+          dc.bufferedAmountLowThreshold = LOW_WATER_THRESHOLD;
+        } catch {
+          // Ignore
+        }
+      }
+
+      startSlotHeartbeat(slot);
+
+      // Select as active transfer partner if none is currently active
+      if (!activePeerIdRef.current || !peerSlotsRef.current.get(activePeerIdRef.current)?.conn.open) {
+        activePeerIdRef.current = slot.remoteId;
+        setActivePeerId(slot.remoteId);
+      }
+      syncOnlineState();
+    },
+    [clearReconnectTimer, startSlotHeartbeat, stopSlotTimers, syncOnlineState]
+  );
+
   const handleControlMessage = useCallback(
-    (msg: ControlMessage, conn: DataConnection) => {
+    (msg: ControlMessage, slot: PeerSlot) => {
+      // Pairing handshake messages (allowed before authentication)
+      if (msg.type === 'PAIR_REQ') {
+        const session = pairingSessionRef.current;
+        if (!session || Date.now() > session.expiresAt) {
+          clearPairingSession();
+          sendControl(slot.conn, {
+            type: 'PAIR_REJECT',
+            reason: 'Mã PIN ghép đôi đã hết hạn. Hãy bấm "Tạo mã QR để kết nối" để tạo mã khác.',
+          });
+          setTimeout(() => {
+            try {
+              slot.conn.close();
+            } catch {
+              // Ignore
+            }
+          }, 150);
+          return;
+        }
+
+        if (msg.pin !== session.pin) {
+          sendControl(slot.conn, {
+            type: 'PAIR_REJECT',
+            reason: 'Mã PIN ghép đôi không chính xác.',
+          });
+          setTimeout(() => {
+            try {
+              slot.conn.close();
+            } catch {
+              // Ignore
+            }
+          }, 150);
+          return;
+        }
+
+        // Valid one-time PIN -> issue trustToken, persist both sides, wipe temporary PIN
+        const trustToken = generateTrustToken();
+        const remoteId = msg.deviceId || slot.remoteId;
+        const remoteName = msg.deviceName || 'Thiết bị mới';
+        const remoteType: 'desktop' | 'mobile' = msg.deviceType === 'mobile' ? 'mobile' : 'desktop';
+
+        slot.remoteId = remoteId;
+        slot.purpose = 'auth';
+
+        persistPairedList({
+          peerId: remoteId,
+          name: remoteName,
+          deviceType: remoteType,
+          trustToken,
+          autoAccept: true,
+          lastConnected: Date.now(),
+        });
+
+        clearPairingSession();
+
+        sendControl(slot.conn, {
+          type: 'PAIR_OK',
+          trustToken,
+          deviceId: identityRef.current.deviceId,
+          deviceName: identityRef.current.deviceName,
+          deviceType: identityRef.current.deviceType,
+        });
+
+        markSlotAuthenticated(slot, remoteName, remoteType);
+        activePeerIdRef.current = remoteId;
+        setActivePeerId(remoteId);
+        syncOnlineState();
+        onNotifyRef.current(`Đã ghép đôi thành công với ${remoteName}`, 'success');
+        return;
+      }
+
+      if (msg.type === 'PAIR_OK') {
+        const remoteId = msg.deviceId || slot.remoteId;
+        const remoteName = msg.deviceName || 'Thiết bị đã ghép đôi';
+        const remoteType: 'desktop' | 'mobile' = msg.deviceType === 'mobile' ? 'mobile' : 'desktop';
+
+        slot.remoteId = remoteId;
+        slot.purpose = 'auth';
+
+        persistPairedList({
+          peerId: remoteId,
+          name: remoteName,
+          deviceType: remoteType,
+          trustToken: msg.trustToken,
+          autoAccept: true,
+          lastConnected: Date.now(),
+        });
+
+        cleanPairParamsFromUrl();
+        markSlotAuthenticated(slot, remoteName, remoteType);
+        activePeerIdRef.current = remoteId;
+        setActivePeerId(remoteId);
+        syncOnlineState();
+        onNotifyRef.current(`Đã ghép đôi thành công với ${remoteName}`, 'success');
+        return;
+      }
+
+      if (msg.type === 'PAIR_REJECT') {
+        cleanPairParamsFromUrl();
+        setErrorMessage(msg.reason || 'Yêu cầu ghép đôi bị từ chối.');
+        onNotifyRef.current(msg.reason || 'Yêu cầu ghép đôi bị từ chối.', 'error');
+        try {
+          slot.conn.close();
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+
+      // Zero-Friction Auth handshake on every open DataChannel
+      if (msg.type === 'AUTH_HELLO') {
+        const incomingId = msg.deviceId || slot.remoteId;
+        const incomingName = msg.deviceName || 'Thiết bị kết nối';
+        const incomingType: 'desktop' | 'mobile' = msg.deviceType === 'mobile' ? 'mobile' : 'desktop';
+        slot.remoteId = incomingId;
+        slot.deviceName = incomingName;
+        slot.deviceType = incomingType;
+
+        const trusted = pairedDevicesRef.current.find((d) => d.peerId === incomingId);
+        if (trusted && msg.trustToken && trusted.trustToken === msg.trustToken) {
+          persistPairedList({
+            ...trusted,
+            name: incomingName || trusted.name,
+            deviceType: incomingType,
+            lastConnected: Date.now(),
+          });
+          sendControl(slot.conn, {
+            type: 'AUTH_OK',
+            deviceId: identityRef.current.deviceId,
+            deviceName: identityRef.current.deviceName,
+            deviceType: identityRef.current.deviceType,
+          });
+          markSlotAuthenticated(slot, incomingName, incomingType);
+          return;
+        }
+
+        // Token missing or mismatched -> hold unauthenticated until user confirms or blocks
+        const slotKey = createTransferId();
+        pendingAuthSlotsRef.current.set(slotKey, slot);
+        setPendingAuthPrompt({
+          slotKey,
+          deviceId: incomingId,
+          deviceName: incomingName,
+          deviceType: incomingType,
+          reason: trusted ? 'token_mismatch' : 'unknown',
+        });
+        return;
+      }
+
+      if (msg.type === 'AUTH_OK') {
+        const remoteId = msg.deviceId || slot.remoteId;
+        const remoteName = msg.deviceName || slot.deviceName || 'Thiết bị kết nối';
+        const remoteType: 'desktop' | 'mobile' = msg.deviceType === 'mobile' ? 'mobile' : 'desktop';
+        slot.remoteId = remoteId;
+
+        const trusted = pairedDevicesRef.current.find((d) => d.peerId === remoteId);
+        if (trusted) {
+          persistPairedList({
+            ...trusted,
+            name: remoteName || trusted.name,
+            deviceType: remoteType,
+            lastConnected: Date.now(),
+          });
+        }
+        markSlotAuthenticated(slot, remoteName, remoteType);
+        return;
+      }
+
+      if (msg.type === 'AUTH_FAIL') {
+        onNotifyRef.current(msg.reason || 'Xác thực kết nối bị từ chối.', 'error');
+        try {
+          slot.conn.close();
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+
+      // Heartbeat PING / PONG (also handle legacy lowercase ping/pong)
+      if (msg.type === 'PING' || msg.type === 'ping') {
+        sendControl(slot.conn, { type: msg.type === 'PING' ? 'PONG' : 'pong' });
+        return;
+      }
+
+      if (msg.type === 'PONG' || msg.type === 'pong') {
+        slot.awaitingPong = false;
+        if (slot.pongTimer) {
+          clearTimeout(slot.pongTimer);
+          slot.pongTimer = null;
+        }
+        return;
+      }
+
+      // Block file/text traffic over unauthenticated DataChannels
+      if (!slot.authenticated) {
+        return;
+      }
+
       switch (msg.type) {
         case 'hello': {
-          setRemoteDeviceName(msg.deviceName || 'Thiết bị kết nối');
-          break;
-        }
-        case 'ping': {
-          sendControl(conn, { type: 'pong' });
-          break;
-        }
-        case 'pong': {
+          slot.deviceName = msg.deviceName || slot.deviceName;
+          if (activePeerIdRef.current === slot.remoteId) {
+            setRemoteDeviceName(slot.deviceName);
+          }
           break;
         }
         case 'text': {
@@ -327,8 +775,8 @@ export function usePeerTransfer({
             mimeType: buf.mimeType,
             isZip: buf.isZip,
             fileCount: buf.fileCount,
-            roomId: roomIdRef.current,
-            peerDeviceName: remoteDeviceNameRef.current || 'Thiết bị đối tác',
+            roomId: identityRef.current.deviceId,
+            peerDeviceName: slot.deviceName || remoteDeviceNameRef.current || 'Thiết bị đối tác',
           });
 
           if (autoDownloadRef.current) {
@@ -349,11 +797,20 @@ export function usePeerTransfer({
         }
       }
     },
-    [prependActivity, sendControl, updateFileActivity]
+    [
+      clearPairingSession,
+      markSlotAuthenticated,
+      persistPairedList,
+      prependActivity,
+      sendControl,
+      syncOnlineState,
+      updateFileActivity,
+    ]
   );
 
   const handleBinaryPacket = useCallback(
-    (buffer: ArrayBuffer) => {
+    (buffer: ArrayBuffer, slot: PeerSlot) => {
+      if (!slot.authenticated) return;
       const decoded = decodeChunkPacket(buffer);
       if (!decoded) return;
 
@@ -394,12 +851,12 @@ export function usePeerTransfer({
   );
 
   const handleIncomingData = useCallback(
-    async (data: unknown, conn: DataConnection) => {
+    async (data: unknown, slot: PeerSlot) => {
       if (typeof data === 'string') {
         try {
           const parsed = JSON.parse(data) as ControlMessage;
           if (parsed && typeof parsed.type === 'string') {
-            handleControlMessage(parsed, conn);
+            handleControlMessage(parsed, slot);
           }
         } catch {
           // Ignore malformed control payload
@@ -408,44 +865,47 @@ export function usePeerTransfer({
       }
 
       if (data instanceof ArrayBuffer) {
-        handleBinaryPacket(data);
+        handleBinaryPacket(data, slot);
         return;
       }
 
       if (ArrayBuffer.isView(data)) {
         const copy = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-        handleBinaryPacket(copy as ArrayBuffer);
+        handleBinaryPacket(copy as ArrayBuffer, slot);
         return;
       }
 
       if (typeof Blob !== 'undefined' && data instanceof Blob) {
         const arrBuf = await data.arrayBuffer();
-        handleBinaryPacket(arrBuf);
+        handleBinaryPacket(arrBuf, slot);
       }
     },
     [handleBinaryPacket, handleControlMessage]
   );
 
-  const setupConnection = useCallback(
-    (conn: DataConnection) => {
-      // Cleanly replace any existing connection
-      if (connRef.current && connRef.current !== conn) {
-        try {
-          connRef.current.close();
-        } catch {
-          // Ignore
-        }
-      }
-
-      connRef.current = conn;
-      setErrorMessage(null);
+  const setupSlot = useCallback(
+    (
+      conn: DataConnection,
+      remoteId: string,
+      options: { initiatedByMe: boolean; purpose: 'auth' | 'pair'; pairPin?: string }
+    ) => {
+      const slot: PeerSlot = {
+        conn,
+        remoteId,
+        deviceName:
+          pairedDevicesRef.current.find((d) => d.peerId === remoteId)?.name || 'Thiết bị kết nối',
+        deviceType:
+          pairedDevicesRef.current.find((d) => d.peerId === remoteId)?.deviceType || 'desktop',
+        purpose: options.purpose,
+        authenticated: false,
+        heartbeatTimer: null,
+        pongTimer: null,
+        awaitingPong: false,
+        pairPin: options.pairPin,
+      };
 
       const onOpen = () => {
-        if (!mountedRef.current || connRef.current !== conn) return;
-        setConnectionState('connected');
-        setErrorMessage(null);
-
-        // Configure binaryType for fast raw ArrayBuffer delivery
+        if (!mountedRef.current) return;
         const dc = getUnderlyingDataChannel(conn);
         if (dc) {
           try {
@@ -456,55 +916,80 @@ export function usePeerTransfer({
           }
         }
 
-        // Send device greeting
-        sendControl(conn, {
-          type: 'hello',
-          deviceName: localDeviceNameRef.current,
-        });
+        if (options.purpose === 'pair' && options.pairPin) {
+          sendControl(conn, {
+            type: 'PAIR_REQ',
+            pin: options.pairPin,
+            deviceId: identityRef.current.deviceId,
+            deviceName: identityRef.current.deviceName,
+            deviceType: identityRef.current.deviceType,
+          });
+          return;
+        }
 
-        // Start lightweight heartbeat
-        stopHeartbeat();
-        heartbeatRef.current = setInterval(() => {
-          if (conn.open) {
-            sendControl(conn, { type: 'ping' });
-          }
-        }, 15000);
-
-        onNotifyRef.current('Hai thiết bị đã kết nối thành công', 'success');
+        // Every non-pairing DataChannel immediately sends AUTH_HELLO as its very first packet
+        if (options.initiatedByMe) {
+          const trusted = pairedDevicesRef.current.find((d) => d.peerId === remoteId);
+          sendControl(conn, {
+            type: 'AUTH_HELLO',
+            deviceId: identityRef.current.deviceId,
+            trustToken: trusted?.trustToken || '',
+            deviceName: identityRef.current.deviceName,
+            deviceType: identityRef.current.deviceType,
+          });
+        }
       };
 
       const onClose = () => {
-        if (!mountedRef.current || connRef.current !== conn) return;
-        stopHeartbeat();
-        connRef.current = null;
-        setRemoteDeviceName(null);
-        setConnectionState('disconnected');
+        stopSlotTimers(slot);
+        connectingSetRef.current.delete(remoteId);
 
-        // Mark any in-flight incoming buffers as error
-        incomingRef.current.forEach((buf) => {
-          updateFileActivity(buf.id, {
-            status: 'error',
-            speedBps: 0,
-            etaSeconds: null,
-            errorMessage: 'Kết nối bị ngắt giữa chừng',
-          });
+        // Remove from pending auth prompts if applicable
+        pendingAuthSlotsRef.current.forEach((pendingSlot, key) => {
+          if (pendingSlot === slot) {
+            pendingAuthSlotsRef.current.delete(key);
+            setPendingAuthPrompt((prev) => (prev?.slotKey === key ? null : prev));
+          }
         });
-        incomingRef.current.clear();
 
-        onNotifyRef.current('Kết nối giữa hai thiết bị đã đóng', 'info');
+        const isCurrentSlot = peerSlotsRef.current.get(slot.remoteId) === slot;
+        if (isCurrentSlot) {
+          peerSlotsRef.current.delete(slot.remoteId);
+
+          // Mark any in-flight incoming buffers belonging to active peer as error
+          if (activePeerIdRef.current === slot.remoteId) {
+            incomingRef.current.forEach((buf) => {
+              updateFileActivity(buf.id, {
+                status: 'error',
+                speedBps: 0,
+                etaSeconds: null,
+                errorMessage: 'Kết nối bị ngắt giữa chừng',
+              });
+            });
+            incomingRef.current.clear();
+          }
+        }
+
+        syncOnlineState();
+
+        // Schedule exponential backoff auto-reconnect for paired devices unless user manually disconnected
+        if (
+          mountedRef.current &&
+          pairedDevicesRef.current.some((d) => d.peerId === slot.remoteId) &&
+          !manualDisconnectRef.current.has(slot.remoteId)
+        ) {
+          scheduleReconnectRef.current(slot.remoteId);
+        }
       };
 
-      const onError = (err: unknown) => {
-        if (!mountedRef.current || connRef.current !== conn) return;
-        const msg = err instanceof Error ? err.message : 'Lỗi truyền dữ liệu P2P';
-        setErrorMessage(msg);
-        setConnectionState('error');
-        onNotifyRef.current(msg, 'error');
+      const onError = () => {
+        connectingSetRef.current.delete(remoteId);
+        syncOnlineState();
       };
 
       conn.on('open', onOpen);
       conn.on('data', (data) => {
-        void handleIncomingData(data, conn);
+        void handleIncomingData(data, slot);
       });
       conn.on('close', onClose);
       conn.on('error', onError);
@@ -513,19 +998,212 @@ export function usePeerTransfer({
         onOpen();
       }
     },
-    [handleIncomingData, sendControl, stopHeartbeat, updateFileActivity]
+    [handleIncomingData, sendControl, stopSlotTimers, syncOnlineState, updateFileActivity]
+  );
+
+  // Exponential backoff auto-reconnect (2s, 5s, 10s, 20s, max 30s)
+  const scheduleReconnect = useCallback(
+    (peerId: string) => {
+      if (!mountedRef.current) return;
+      if (manualDisconnectRef.current.has(peerId)) return;
+      if (!pairedDevicesRef.current.some((d) => d.peerId === peerId)) return;
+      if (peerSlotsRef.current.get(peerId)?.conn.open) return;
+
+      clearReconnectTimer(peerId);
+      const attempt = backoffAttemptsRef.current.get(peerId) ?? 0;
+      const delay = BACKOFF_DELAYS_MS[Math.min(attempt, BACKOFF_DELAYS_MS.length - 1)];
+      backoffAttemptsRef.current.set(peerId, attempt + 1);
+
+      const timer = setTimeout(() => {
+        reconnectTimersRef.current.delete(peerId);
+        dialPairedPeerRef.current(peerId, false);
+      }, delay);
+      reconnectTimersRef.current.set(peerId, timer);
+    },
+    [clearReconnectTimer]
+  );
+
+  const dialPairedPeer = useCallback(
+    (peerId: string, resetBackoff = false) => {
+      const peer = peerRef.current;
+      if (!peer || peer.destroyed || !peer.open || !mountedRef.current) return;
+      if (peerId === identityRef.current.deviceId) return;
+      if (peerSlotsRef.current.get(peerId)?.conn.open) return;
+      if (connectingSetRef.current.has(peerId)) return;
+
+      if (resetBackoff) {
+        backoffAttemptsRef.current.set(peerId, 0);
+        clearReconnectTimer(peerId);
+        manualDisconnectRef.current.delete(peerId);
+      }
+
+      connectingSetRef.current.add(peerId);
+      syncOnlineState();
+
+      try {
+        const conn = peer.connect(peerId, {
+          reliable: true,
+          serialization: 'raw',
+        });
+
+        const connectTimeout = setTimeout(() => {
+          if (!conn.open && connectingSetRef.current.has(peerId)) {
+            connectingSetRef.current.delete(peerId);
+            try {
+              conn.close();
+            } catch {
+              // Ignore
+            }
+            syncOnlineState();
+            scheduleReconnect(peerId);
+          }
+        }, 7000);
+
+        conn.on('open', () => clearTimeout(connectTimeout));
+        conn.on('close', () => clearTimeout(connectTimeout));
+        conn.on('error', () => clearTimeout(connectTimeout));
+
+        setupSlot(conn, peerId, { initiatedByMe: true, purpose: 'auth' });
+      } catch {
+        connectingSetRef.current.delete(peerId);
+        syncOnlineState();
+        scheduleReconnect(peerId);
+      }
+    },
+    [clearReconnectTimer, scheduleReconnect, setupSlot, syncOnlineState]
+  );
+
+  useEffect(() => {
+    scheduleReconnectRef.current = scheduleReconnect;
+  }, [scheduleReconnect]);
+
+  useEffect(() => {
+    dialPairedPeerRef.current = dialPairedPeer;
+  }, [dialPairedPeer]);
+
+  const reconnectAllPaired = useCallback(
+    (resetBackoff: boolean) => {
+      const list = pairedDevicesRef.current;
+      for (const device of list) {
+        if (!peerSlotsRef.current.get(device.peerId)?.conn.open) {
+          dialPairedPeerRef.current(device.peerId, resetBackoff);
+        }
+      }
+    },
+    []
+  );
+
+  const pairWithQrPayload = useCallback(
+    (pairId: string, pin: string) => {
+      const cleanId = pairId.trim();
+      const cleanPin = pin.trim();
+      if (!cleanId || !/^\d{6}$/.test(cleanPin)) {
+        onNotifyRef.current('Mã QR ghép đôi không hợp lệ.', 'error');
+        return;
+      }
+      if (cleanId === identityRef.current.deviceId) {
+        onNotifyRef.current('Bạn không thể ghép đôi với chính thiết bị này.', 'info');
+        cleanPairParamsFromUrl();
+        return;
+      }
+
+      const peer = peerRef.current;
+      if (!peer || peer.destroyed || !peer.open) {
+        pendingUrlPairRef.current = { pairId: cleanId, pin: cleanPin };
+        setConnectionState('connecting');
+        return;
+      }
+
+      setErrorMessage(null);
+      setConnectionState('connecting');
+      onNotifyRef.current('Đang gửi yêu cầu ghép đôi bảo mật...', 'info');
+
+      try {
+        const conn = peer.connect(cleanId, {
+          reliable: true,
+          serialization: 'raw',
+        });
+        setupSlot(conn, cleanId, {
+          initiatedByMe: true,
+          purpose: 'pair',
+          pairPin: cleanPin,
+        });
+      } catch {
+        setErrorMessage('Không thể kết nối tới thiết bị đang hiển thị mã QR.');
+        setConnectionState('error');
+      }
+    },
+    [setupSlot]
+  );
+
+  const connectToRoom = useCallback(
+    (rawTargetId: string) => {
+      const targetId = normalizeDialTarget(rawTargetId);
+      if (!targetId || targetId === identityRef.current.deviceId) {
+        onNotifyRef.current('Mã thiết bị hoặc mã phòng không hợp lệ.', 'error');
+        return;
+      }
+
+      const peer = peerRef.current;
+      if (!peer || peer.destroyed || !peer.open) {
+        pendingUrlRoomRef.current = targetId;
+        setConnectionState('connecting');
+        return;
+      }
+
+      manualDisconnectRef.current.delete(targetId);
+      setErrorMessage(null);
+
+      // If already authenticated & online, just focus it
+      if (peerSlotsRef.current.get(targetId)?.conn.open) {
+        activePeerIdRef.current = targetId;
+        setActivePeerId(targetId);
+        syncOnlineState();
+        return;
+      }
+
+      connectingSetRef.current.add(targetId);
+      syncOnlineState();
+      try {
+        const conn = peer.connect(targetId, {
+          reliable: true,
+          serialization: 'raw',
+        });
+        setupSlot(conn, targetId, { initiatedByMe: true, purpose: 'auth' });
+      } catch {
+        connectingSetRef.current.delete(targetId);
+        setErrorMessage('Không thể kết nối tới thiết bị kia.');
+        setConnectionState('error');
+      }
+    },
+    [setupSlot, syncOnlineState]
   );
 
   const destroyPeer = useCallback(() => {
-    stopHeartbeat();
-    if (connRef.current) {
+    clearAllReconnectTimers();
+    if (idRetryTimerRef.current) {
+      clearTimeout(idRetryTimerRef.current);
+      idRetryTimerRef.current = null;
+    }
+    peerSlotsRef.current.forEach((slot) => {
+      stopSlotTimers(slot);
       try {
-        connRef.current.close();
+        slot.conn.close();
       } catch {
         // Ignore
       }
-      connRef.current = null;
-    }
+    });
+    peerSlotsRef.current.clear();
+    pendingAuthSlotsRef.current.forEach((slot) => {
+      stopSlotTimers(slot);
+      try {
+        slot.conn.close();
+      } catch {
+        // Ignore
+      }
+    });
+    pendingAuthSlotsRef.current.clear();
+    connectingSetRef.current.clear();
     if (peerRef.current) {
       try {
         peerRef.current.destroy();
@@ -534,166 +1212,157 @@ export function usePeerTransfer({
       }
       peerRef.current = null;
     }
-  }, [stopHeartbeat]);
+  }, [clearAllReconnectTimers, stopSlotTimers]);
 
-  const startHostRoom = useCallback(
-    (forcedId?: string) => {
-      destroyPeer();
-      const targetId = forcedId ? normalizeRoomId(forcedId) : generateRoomId(6);
-      setRoomId(targetId);
-      setIsHostMode(true);
-      setRemoteDeviceName(null);
+  const initPersistentPeer = useCallback(() => {
+    destroyPeer();
+    setErrorMessage(null);
+    setConnectionState('initializing');
+
+    const myId = identityRef.current.deviceId;
+    const peer = new Peer(myId, {
+      config: { iceServers: ICE_SERVERS },
+      debug: 0,
+    });
+    peerRef.current = peer;
+
+    peer.on('open', () => {
+      if (!mountedRef.current || peerRef.current !== peer) return;
+      idCollisionRetriesRef.current = 0;
       setErrorMessage(null);
-      setConnectionState('initializing');
+      setConnectionState('waiting');
 
-      const peer = new Peer(`${PEER_PREFIX}${targetId}`, {
-        config: { iceServers: ICE_SERVERS },
-        debug: 0,
+      // Handle queued URL QR pairing (?pair=...&pin=...) immediately
+      if (pendingUrlPairRef.current) {
+        const queued = pendingUrlPairRef.current;
+        pendingUrlPairRef.current = null;
+        pairWithQrPayload(queued.pairId, queued.pin);
+      } else if (pendingUrlRoomRef.current) {
+        const queuedRoom = pendingUrlRoomRef.current;
+        pendingUrlRoomRef.current = null;
+        connectToRoom(queuedRoom);
+      }
+
+      // Silently auto-connect to every saved device in 2cdrop_paired_devices
+      reconnectAllPaired(true);
+    });
+
+    peer.on('connection', (incomingConn) => {
+      if (!mountedRef.current || peerRef.current !== peer) return;
+      setupSlot(incomingConn, incomingConn.peer, {
+        initiatedByMe: false,
+        purpose: 'auth',
       });
+    });
 
-      peerRef.current = peer;
+    peer.on('disconnected', () => {
+      if (!mountedRef.current || peerRef.current !== peer) return;
+      if (!peer.destroyed) {
+        try {
+          peer.reconnect();
+        } catch {
+          // Ignore
+        }
+      }
+    });
 
-      peer.on('open', () => {
-        if (!mountedRef.current || peerRef.current !== peer) return;
-        setConnectionState('waiting');
-      });
+    peer.on('error', (err) => {
+      if (!mountedRef.current || peerRef.current !== peer) return;
+      const errType = (err as { type?: string }).type;
 
-      peer.on('connection', (incomingConn) => {
-        if (!mountedRef.current || peerRef.current !== peer) return;
-        setConnectionState('connecting');
-        setupConnection(incomingConn);
-      });
+      // Fast F5 collision handling: retry up to 3 times (1.5s apart)
+      if (errType === 'unavailable-id') {
+        if (idCollisionRetriesRef.current < MAX_ID_COLLISION_RETRIES) {
+          idCollisionRetriesRef.current += 1;
+          const attempt = idCollisionRetriesRef.current;
+          setErrorMessage(
+            `Đang đồng bộ lại định danh thiết bị (lần ${attempt}/${MAX_ID_COLLISION_RETRIES})...`
+          );
+          idRetryTimerRef.current = setTimeout(() => {
+            if (mountedRef.current) initPersistentPeer();
+          }, ID_COLLISION_RETRY_DELAY_MS);
+          return;
+        }
+        setDuplicateTabWarning(true);
+        setErrorMessage(
+          'Định danh thiết bị đang được dùng ở một tab khác. Hãy đóng tab trùng rồi thử lại.'
+        );
+        setConnectionState('error');
+        return;
+      }
 
-      peer.on('disconnected', () => {
-        if (!mountedRef.current || peerRef.current !== peer) return;
-        // Attempt silent signaling reconnect if peer is not destroyed
-        if (!peer.destroyed) {
+      if (errType === 'peer-unavailable') {
+        const msg = String(err.message || '');
+        connectingSetRef.current.forEach((targetId) => {
+          if (msg.includes(targetId)) {
+            connectingSetRef.current.delete(targetId);
+            if (pairedDevicesRef.current.some((d) => d.peerId === targetId)) {
+              scheduleReconnect(targetId);
+            }
+          }
+        });
+        syncOnlineState();
+        return;
+      }
+
+      const message =
+        errType === 'network' || errType === 'server-error' || errType === 'socket-error'
+          ? 'Không thể kết nối máy chủ tín hiệu WebRTC. Hãy kiểm tra mạng và thử lại.'
+          : err.message || 'Đã xảy ra lỗi kết nối.';
+      setErrorMessage(message);
+      setConnectionState('error');
+    });
+  }, [connectToRoom, destroyPeer, pairWithQrPayload, reconnectAllPaired, scheduleReconnect, setupSlot, syncOnlineState]);
+
+  // Initial mount: read ?pair=...&pin=... (or legacy ?room=...) and boot persistent Peer
+  useEffect(() => {
+    mountedRef.current = true;
+    const params = new URLSearchParams(window.location.search);
+    const urlPair = params.get('pair');
+    const urlPin = params.get('pin');
+    const urlRoom = params.get('room');
+
+    if (urlPair && urlPin && /^\d{6}$/.test(urlPin.trim())) {
+      pendingUrlPairRef.current = { pairId: urlPair.trim(), pin: urlPin.trim() };
+    } else if (urlRoom && normalizeRoomId(urlRoom).length >= 4) {
+      pendingUrlRoomRef.current = normalizeDialTarget(urlRoom);
+    }
+
+    initPersistentPeer();
+
+    // Instant reconnect on tab wake / screen unlock or Wi-Fi change
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        if (peerRef.current && peerRef.current.disconnected && !peerRef.current.destroyed) {
           try {
-            peer.reconnect();
+            peerRef.current.reconnect();
           } catch {
             // Ignore
           }
         }
-      });
+        reconnectAllPaired(true);
+      }
+    };
 
-      peer.on('error', (err) => {
-        if (!mountedRef.current || peerRef.current !== peer) return;
-        const errType = (err as { type?: string }).type;
-        if (errType === 'unavailable-id') {
-          // Collision on signaling broker — silently retry with a fresh short ID
-          startHostRoom();
-          return;
+    const handleOnline = () => {
+      if (peerRef.current && peerRef.current.disconnected && !peerRef.current.destroyed) {
+        try {
+          peerRef.current.reconnect();
+        } catch {
+          // Ignore
         }
-        const message =
-          errType === 'network' || errType === 'server-error' || errType === 'socket-error'
-            ? 'Không thể kết nối máy chủ tín hiệu WebRTC. Hãy kiểm tra mạng và thử lại.'
-            : err.message || 'Đã xảy ra lỗi kết nối.';
-        setErrorMessage(message);
-        setConnectionState('error');
-      });
-    },
-    [destroyPeer, setupConnection]
-  );
-
-  const connectToRoom = useCallback(
-    (rawTargetId: string) => {
-      const normalized = normalizeRoomId(rawTargetId);
-      if (normalized.length < 4) {
-        onNotifyRef.current('Mã phòng không hợp lệ (tối thiểu 4 ký tự).', 'error');
-        return;
       }
+      reconnectAllPaired(true);
+    };
 
-      setErrorMessage(null);
-      setConnectionState('connecting');
-      setRoomId(normalized);
-      setIsHostMode(false);
-
-      const initiateDial = (peer: Peer) => {
-        const conn = peer.connect(`${PEER_PREFIX}${normalized}`, {
-          reliable: true,
-          serialization: 'raw',
-        });
-        setupConnection(conn);
-      };
-
-      const existingPeer = peerRef.current;
-      if (existingPeer && !existingPeer.destroyed && existingPeer.open) {
-        initiateDial(existingPeer);
-        return;
-      }
-
-      destroyPeer();
-      const guestPeer = new Peer({
-        config: { iceServers: ICE_SERVERS },
-        debug: 0,
-      });
-      peerRef.current = guestPeer;
-
-      guestPeer.on('open', () => {
-        if (!mountedRef.current || peerRef.current !== guestPeer) return;
-        initiateDial(guestPeer);
-      });
-
-      guestPeer.on('error', (err) => {
-        if (!mountedRef.current || peerRef.current !== guestPeer) return;
-        const errType = (err as { type?: string }).type;
-        const message =
-          errType === 'peer-unavailable'
-            ? `Không tìm thấy phòng ${normalized}. Hãy kiểm tra mã phòng hoặc mở lại trang trên thiết bị gửi.`
-            : errType === 'network' || errType === 'server-error'
-              ? 'Không thể kết nối máy chủ tín hiệu WebRTC. Vui lòng thử lại.'
-              : err.message || 'Không thể kết nối đến thiết bị kia.';
-        setErrorMessage(message);
-        setConnectionState('error');
-        onNotifyRef.current(message, 'error');
-      });
-    },
-    [destroyPeer, setupConnection]
-  );
-
-  const disconnectCurrent = useCallback(() => {
-    stopHeartbeat();
-    if (connRef.current) {
-      try {
-        connRef.current.close();
-      } catch {
-        // Ignore
-      }
-      connRef.current = null;
-    }
-    setRemoteDeviceName(null);
-    setErrorMessage(null);
-
-    if (isHostMode && peerRef.current && !peerRef.current.destroyed && peerRef.current.open) {
-      setConnectionState('waiting');
-    } else {
-      startHostRoom();
-    }
-  }, [isHostMode, startHostRoom, stopHeartbeat]);
-
-  const regenerateRoom = useCallback(() => {
-    // Strip ?room= from URL cleanly if present
-    if (typeof window !== 'undefined' && window.location.search.includes('room=')) {
-      const cleanUrl = `${window.location.origin}${window.location.pathname}${window.location.hash}`;
-      window.history.replaceState({}, '', cleanUrl);
-    }
-    startHostRoom();
-    onNotifyRef.current('Đã tạo mã phòng mới', 'info');
-  }, [startHostRoom]);
-
-  // Initial mount: auto-join if ?room=<ID> is in URL, else host a new room
-  useEffect(() => {
-    mountedRef.current = true;
-    const params = new URLSearchParams(window.location.search);
-    const urlRoom = params.get('room');
-    if (urlRoom && normalizeRoomId(urlRoom).length >= 4) {
-      connectToRoom(urlRoom);
-    } else {
-      startHostRoom();
-    }
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('online', handleOnline);
 
     return () => {
       mountedRef.current = false;
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('online', handleOnline);
+      clearPairingSession();
       destroyPeer();
       blobUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
       blobUrlsRef.current = [];
@@ -701,6 +1370,134 @@ export function usePeerTransfer({
     // Run once on mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const startAddDevicePairing = useCallback(() => {
+    clearPairingSession();
+    const pin = generatePairingPin();
+    const expiresAt = Date.now() + PAIRING_PIN_TTL_MS;
+    const qrUrl = buildPairUrl(identityRef.current.deviceId, pin);
+    const session: PairingPinSession = { pin, expiresAt, qrUrl };
+    setPairingSession(session);
+    pairingSessionRef.current = session;
+
+    pairPinExpiryTimerRef.current = setTimeout(() => {
+      setPairingSession((prev) => (prev?.pin === pin ? null : prev));
+      if (pairingSessionRef.current?.pin === pin) {
+        pairingSessionRef.current = null;
+      }
+    }, PAIRING_PIN_TTL_MS);
+  }, [clearPairingSession]);
+
+  const approvePendingAuth = useCallback(() => {
+    if (!pendingAuthPrompt) return;
+    const slot = pendingAuthSlotsRef.current.get(pendingAuthPrompt.slotKey);
+    pendingAuthSlotsRef.current.delete(pendingAuthPrompt.slotKey);
+    setPendingAuthPrompt(null);
+    if (!slot || !slot.conn.open) return;
+
+    sendControl(slot.conn, {
+      type: 'AUTH_OK',
+      deviceId: identityRef.current.deviceId,
+      deviceName: identityRef.current.deviceName,
+      deviceType: identityRef.current.deviceType,
+    });
+    markSlotAuthenticated(slot, pendingAuthPrompt.deviceName, pendingAuthPrompt.deviceType);
+    activePeerIdRef.current = slot.remoteId;
+    setActivePeerId(slot.remoteId);
+    syncOnlineState();
+    onNotifyRef.current(`Đã chấp nhận kết nối từ ${pendingAuthPrompt.deviceName}`, 'success');
+  }, [markSlotAuthenticated, pendingAuthPrompt, sendControl, syncOnlineState]);
+
+  const rejectPendingAuth = useCallback(() => {
+    if (!pendingAuthPrompt) return;
+    const slot = pendingAuthSlotsRef.current.get(pendingAuthPrompt.slotKey);
+    pendingAuthSlotsRef.current.delete(pendingAuthPrompt.slotKey);
+    setPendingAuthPrompt(null);
+    if (!slot) return;
+
+    sendControl(slot.conn, {
+      type: 'AUTH_FAIL',
+      reason: 'Thiết bị đối tác đã từ chối kết nối chưa xác thực.',
+    });
+    try {
+      slot.conn.close();
+    } catch {
+      // Ignore
+    }
+  }, [pendingAuthPrompt, sendControl]);
+
+  const updateDeviceName = useCallback((nextName: string) => {
+    const updated = saveIdentity({
+      ...identityRef.current,
+      deviceName: nextName,
+    });
+    setIdentity(updated);
+    identityRef.current = updated;
+  }, []);
+
+  const selectActivePeer = useCallback(
+    (peerId: string) => {
+      const slot = peerSlotsRef.current.get(peerId);
+      if (slot && slot.authenticated && slot.conn.open) {
+        activePeerIdRef.current = peerId;
+        setActivePeerId(peerId);
+        syncOnlineState();
+      } else {
+        dialPairedPeer(peerId, true);
+      }
+    },
+    [dialPairedPeer, syncOnlineState]
+  );
+
+  const removePaired = useCallback(
+    (peerId: string) => {
+      manualDisconnectRef.current.add(peerId);
+      clearReconnectTimer(peerId);
+      const slot = peerSlotsRef.current.get(peerId);
+      if (slot) {
+        stopSlotTimers(slot);
+        try {
+          slot.conn.close();
+        } catch {
+          // Ignore
+        }
+        peerSlotsRef.current.delete(peerId);
+      }
+      setPairedDevices((prev) => {
+        const next = removePairedDevice(prev, peerId);
+        pairedDevicesRef.current = next;
+        return next;
+      });
+      syncOnlineState();
+      onNotifyRef.current('Đã hủy ghép đôi thiết bị', 'info');
+    },
+    [clearReconnectTimer, stopSlotTimers, syncOnlineState]
+  );
+
+  const disconnectCurrent = useCallback(() => {
+    const currentId = activePeerIdRef.current;
+    if (currentId) {
+      manualDisconnectRef.current.add(currentId);
+      clearReconnectTimer(currentId);
+      const slot = peerSlotsRef.current.get(currentId);
+      if (slot) {
+        stopSlotTimers(slot);
+        try {
+          slot.conn.close();
+        } catch {
+          // Ignore
+        }
+        peerSlotsRef.current.delete(currentId);
+      }
+    }
+    syncOnlineState();
+  }, [clearReconnectTimer, stopSlotTimers, syncOnlineState]);
+
+  const regenerateRoom = useCallback(() => {
+    idCollisionRetriesRef.current = 0;
+    initPersistentPeer();
+    onNotifyRef.current('Đã làm mới kết nối thiết bị', 'info');
+  }, [initPersistentPeer]);
 
   const processSendQueue = useCallback(async () => {
     if (processingQueueRef.current) return;
@@ -710,7 +1507,7 @@ export function usePeerTransfer({
     try {
       while (sendQueueRef.current.length > 0) {
         const job = sendQueueRef.current.shift()!;
-        const conn = connRef.current;
+        const conn = getActiveConnection();
 
         if (!conn || !conn.open) {
           updateFileActivity(job.id, {
@@ -770,7 +1567,7 @@ export function usePeerTransfer({
         let aborted = false;
 
         try {
-          for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+          for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
             if (!conn.open || cancelledIdsRef.current.has(job.id)) {
               aborted = true;
               break;
@@ -846,7 +1643,6 @@ export function usePeerTransfer({
           continue;
         }
 
-        // Wait briefly for trailing buffer to flush so progress aligns cleanly with completion
         await waitForBufferDrain(conn, () => !conn.open);
         sendControl(conn, { type: 'file-end', id: job.id });
 
@@ -871,7 +1667,7 @@ export function usePeerTransfer({
           mimeType: job.file.type || 'application/octet-stream',
           isZip: job.isZip,
           fileCount: job.fileCount,
-          roomId: roomIdRef.current,
+          roomId: identityRef.current.deviceId,
           peerDeviceName: remoteDeviceNameRef.current || 'Thiết bị đối tác',
         });
       }
@@ -879,11 +1675,11 @@ export function usePeerTransfer({
       processingQueueRef.current = false;
       setIsSending(false);
     }
-  }, [sendControl, updateFileActivity]);
+  }, [getActiveConnection, sendControl, updateFileActivity]);
 
   const sendFiles = useCallback(
     (files: Array<{ file: File; isZip?: boolean; fileCount?: number }>) => {
-      const conn = connRef.current;
+      const conn = getActiveConnection();
       if (!conn || !conn.open) {
         onNotifyRef.current('Hãy kết nối hai thiết bị trước khi gửi tệp.', 'error');
         return false;
@@ -926,7 +1722,7 @@ export function usePeerTransfer({
       void processSendQueue();
       return true;
     },
-    [prependActivity, processSendQueue]
+    [getActiveConnection, prependActivity, processSendQueue]
   );
 
   const sendTextMessage = useCallback(
@@ -934,7 +1730,7 @@ export function usePeerTransfer({
       const content = rawContent.trim();
       if (!content) return false;
 
-      const conn = connRef.current;
+      const conn = getActiveConnection();
       if (!conn || !conn.open) {
         onNotifyRef.current('Hãy kết nối hai thiết bị trước khi gửi tin nhắn.', 'error');
         return false;
@@ -964,7 +1760,7 @@ export function usePeerTransfer({
       prependActivity(textItem);
       return true;
     },
-    [prependActivity, sendControl]
+    [getActiveConnection, prependActivity, sendControl]
   );
 
   const cancelTransfer = useCallback(
@@ -972,7 +1768,7 @@ export function usePeerTransfer({
       cancelledIdsRef.current.add(id);
       sendQueueRef.current = sendQueueRef.current.filter((job) => job.id !== id);
       incomingRef.current.delete(id);
-      sendControl(connRef.current, { type: 'file-cancel', id });
+      sendControl(getActiveConnection(), { type: 'file-cancel', id });
       updateFileActivity(id, {
         status: 'cancelled',
         speedBps: 0,
@@ -980,7 +1776,7 @@ export function usePeerTransfer({
         errorMessage: 'Đã hủy',
       });
     },
-    [sendControl, updateFileActivity]
+    [getActiveConnection, sendControl, updateFileActivity]
   );
 
   const clearHistory = useCallback(() => {
@@ -1008,20 +1804,44 @@ export function usePeerTransfer({
     setActivities([]);
   }, []);
 
-  const shareUrl =
-    typeof window !== 'undefined' && roomId
-      ? `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(roomId)}`
-      : '';
+  const shareUrl = pairingSession?.qrUrl || (typeof window !== 'undefined'
+    ? `${window.location.origin}/?room=${encodeURIComponent(identity.deviceId)}`
+    : '');
 
   return {
-    roomId,
+    identity,
+    updateDeviceName,
+    roomId: identity.deviceId,
     shareUrl,
-    isHostMode,
+    isHostMode: true,
     connectionState,
     remoteDeviceName,
     errorMessage,
     activities,
     isSending,
+    pairedDevices,
+    onlinePeerIds,
+    connectingPeerIds,
+    activePeerId,
+    pairingSession,
+    pendingAuthPrompt: pendingAuthPrompt
+      ? {
+          deviceId: pendingAuthPrompt.deviceId,
+          deviceName: pendingAuthPrompt.deviceName,
+          deviceType: pendingAuthPrompt.deviceType,
+          reason: pendingAuthPrompt.reason,
+        }
+      : null,
+    duplicateTabWarning,
+    dismissDuplicateTabWarning: () => setDuplicateTabWarning(false),
+    startAddDevicePairing,
+    cancelAddDevicePairing: clearPairingSession,
+    pairWithQrPayload,
+    approvePendingAuth,
+    rejectPendingAuth,
+    selectActivePeer,
+    removePaired,
+    reconnectPeerNow: (peerId: string) => dialPairedPeer(peerId, true),
     connectToRoom,
     disconnectCurrent,
     regenerateRoom,

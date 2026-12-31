@@ -2,11 +2,13 @@ import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'reac
 import jsQR from 'jsqr';
 import { AlertCircle, Camera, CheckCircle2, ImageUp, Loader2, RefreshCw, X } from 'lucide-react';
 import { extractRoomIdFromScan } from '../utils/format';
+import { extractPairPayloadFromScan } from '../utils/pairingStore';
 
 interface QrScannerModalProps {
   open: boolean;
   onClose: () => void;
   onScanRoom: (roomId: string) => void;
+  onScanPair?: (pairId: string, pin: string) => void;
 }
 
 interface BarcodeDetectorLike {
@@ -39,7 +41,7 @@ async function createNativeQrDetector(): Promise<BarcodeDetectorLike | null> {
   }
 }
 
-export function QrScannerModal({ open, onClose, onScanRoom }: QrScannerModalProps) {
+export function QrScannerModal({ open, onClose, onScanRoom, onScanPair }: QrScannerModalProps) {
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [cameraState, setCameraState] = useState<'starting' | 'active' | 'error'>('starting');
   const [detectedFlash, setDetectedFlash] = useState(false);
@@ -77,9 +79,28 @@ export function QrScannerModal({ open, onClose, onScanRoom }: QrScannerModalProp
   const handleDecodedPayload = useCallback(
     (payload: string) => {
       if (handledRef.current) return;
+      const pairPayload = extractPairPayloadFromScan(payload);
+      if (pairPayload && onScanPair) {
+        handledRef.current = true;
+        setDetectedFlash(true);
+        if (rafRef.current !== null) {
+          cancelAnimationFrame(rafRef.current);
+          rafRef.current = null;
+        }
+        if (streamRef.current) {
+          streamRef.current.getTracks().forEach((track) => track.stop());
+          streamRef.current = null;
+        }
+        closeTimerRef.current = setTimeout(() => {
+          onScanPair(pairPayload.pairId, pairPayload.pin);
+          onClose();
+        }, 140);
+        return;
+      }
+
       const roomId = extractRoomIdFromScan(payload);
       if (!roomId) {
-        setHintText('Mã QR không hợp lệ — hãy quét mã phòng từ ứng dụng này.');
+        setHintText('Mã QR không hợp lệ — hãy quét mã ghép đôi hoặc mã phòng từ ứng dụng này.');
         return;
       }
       handledRef.current = true;
@@ -97,7 +118,7 @@ export function QrScannerModal({ open, onClose, onScanRoom }: QrScannerModalProp
         onClose();
       }, 140);
     },
-    [onClose, onScanRoom]
+    [onClose, onScanPair, onScanRoom]
   );
 
   useEffect(() => {

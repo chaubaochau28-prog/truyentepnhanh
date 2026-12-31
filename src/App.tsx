@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import { Header } from './components/Header';
+import { PairedDevicesPanel } from './components/PairedDevicesPanel';
 import { ConnectionPanel } from './components/ConnectionPanel';
 import { LanDiscoveryCard } from './components/LanDiscoveryCard';
 import { DropzonePanel } from './components/DropzonePanel';
@@ -120,6 +121,8 @@ export default function App() {
   } = useAuthHistory({ onNotify: notify });
 
   const {
+    identity,
+    updateDeviceName,
     roomId,
     shareUrl,
     isHostMode,
@@ -127,6 +130,22 @@ export default function App() {
     remoteDeviceName,
     errorMessage,
     activities,
+    pairedDevices,
+    onlinePeerIds,
+    connectingPeerIds,
+    activePeerId,
+    pairingSession,
+    pendingAuthPrompt,
+    duplicateTabWarning,
+    dismissDuplicateTabWarning,
+    startAddDevicePairing,
+    cancelAddDevicePairing,
+    pairWithQrPayload,
+    approvePendingAuth,
+    rejectPendingAuth,
+    selectActivePeer,
+    removePaired,
+    reconnectPeerNow,
     connectToRoom,
     disconnectCurrent,
     regenerateRoom,
@@ -144,6 +163,7 @@ export default function App() {
   });
 
   const isConnected = connectionState === 'connected';
+  const lanRoomId = identity.deviceId;
 
   const {
     status: discoveryStatus,
@@ -155,21 +175,30 @@ export default function App() {
     refresh: refreshDiscovery,
     sendPairRequest,
   } = useLanDiscovery({
-    roomId,
+    roomId: lanRoomId,
     isConnected,
     onIncomingPairRequest: (req) => {
       setIncomingRequest(req);
     },
   });
 
+  // Keep identity deviceName and LAN discovery name in sync
+  const handleUpdateDeviceName = useCallback(
+    (name: string) => {
+      updateDeviceName(name);
+      setDeviceName(name);
+    },
+    [setDeviceName, updateDeviceName]
+  );
+
   const handleSelectLanPeer = useCallback(
     (peer: LanPeer) => {
-      if (isConnected && peer.roomId === roomId) return;
+      if (isConnected && peer.roomId === lanRoomId) return;
       notify(`Đang kết nối tới ${peer.deviceName}...`, 'info');
       sendPairRequest(peer.id);
       connectToRoom(peer.roomId);
     },
-    [connectToRoom, isConnected, notify, roomId, sendPairRequest]
+    [connectToRoom, isConnected, lanRoomId, notify, sendPairRequest]
   );
 
   const handleAcceptPairRequest = useCallback(() => {
@@ -378,6 +407,54 @@ export default function App() {
           </div>
         )}
 
+        {/* Duplicate Tab Warning (BroadcastChannel '2cdrop_tab_lock') */}
+        {duplicateTabWarning && (
+          <div className="mb-5 rounded-2xl border border-amber-300 dark:border-amber-800/80 bg-amber-50/90 dark:bg-amber-950/40 px-4 py-3 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-xs sm:text-sm text-amber-900 dark:text-amber-100">
+              <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span>
+                Bạn đang mở 2 tab trên cùng trình duyệt — hãy đóng bớt 1 tab để tránh xung đột định danh kết nối.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={dismissDuplicateTabWarning}
+              aria-label="Đóng cảnh báo tab trùng"
+              className="p-1 rounded-lg text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/40 cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {/* Untrusted or Mismatched AUTH_HELLO Manual Approval Banner */}
+        {pendingAuthPrompt && (
+          <div className="mb-5 rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50/90 dark:bg-amber-950/40 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="text-sm text-amber-950 dark:text-amber-100">
+              <strong className="font-semibold">{pendingAuthPrompt.deviceName}</strong>{' '}
+              {pendingAuthPrompt.reason === 'token_mismatch'
+                ? 'có mã xác thực không khớp với thiết bị đã lưu.'
+                : 'chưa được ghép đôi trước đó muốn kết nối tới bạn.'}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={approvePendingAuth}
+                className="min-h-[38px] px-4 rounded-lg bg-[#0F62FE] dark:bg-[#4589FF] hover:bg-[#0353E9] text-white text-xs font-medium cursor-pointer"
+              >
+                Chấp nhận
+              </button>
+              <button
+                type="button"
+                onClick={rejectPendingAuth}
+                className="min-h-[38px] px-3 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-[#121721] text-xs font-medium text-amber-900 dark:text-amber-200 cursor-pointer"
+              >
+                Chặn
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Incoming Pair Request Banner */}
         {incomingRequest && !isConnected && (
           <div className="mb-6 rounded-2xl border border-[#0F62FE]/40 dark:border-[#4589FF]/50 bg-[#0F62FE]/5 dark:bg-[#4589FF]/10 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -405,8 +482,25 @@ export default function App() {
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Left Column: QR Pairing + Automatic LAN/Wi-Fi Discovery */}
+          {/* Left Column: Persistent Pairing + Quick Connection + LAN Discovery */}
           <div className="lg:col-span-4 flex flex-col gap-6 lg:sticky lg:top-24">
+            <PairedDevicesPanel
+              identity={identity}
+              pairedDevices={pairedDevices}
+              onlinePeerIds={onlinePeerIds}
+              connectingPeerIds={connectingPeerIds}
+              activePeerId={activePeerId}
+              pairingSession={pairingSession}
+              onUpdateDeviceName={handleUpdateDeviceName}
+              onStartPairing={startAddDevicePairing}
+              onCancelPairing={cancelAddDevicePairing}
+              onOpenScanner={() => setScannerOpen(true)}
+              onSelectPeer={selectActivePeer}
+              onReconnectPeer={reconnectPeerNow}
+              onRemovePeer={removePaired}
+              onCopySuccess={(label) => notify(label, 'success')}
+            />
+
             <ConnectionPanel
               roomId={roomId}
               shareUrl={shareUrl}
@@ -429,9 +523,9 @@ export default function App() {
               peers={nearbyDevices}
               networkCodes={networkCodes}
               deviceName={deviceName}
-              activeRoomId={roomId}
+              activeRoomId={lanRoomId}
               isConnected={isConnected}
-              onChangeDeviceName={setDeviceName}
+              onChangeDeviceName={handleUpdateDeviceName}
               onRefresh={refreshDiscovery}
               onSelectPeer={handleSelectLanPeer}
             />
@@ -479,6 +573,9 @@ export default function App() {
       <QrScannerModal
         open={scannerOpen}
         onClose={() => setScannerOpen(false)}
+        onScanPair={(pairId, pin) => {
+          pairWithQrPayload(pairId, pin);
+        }}
         onScanRoom={(scannedRoomId) => {
           notify(`Đã quét mã phòng ${scannedRoomId}, đang kết nối...`, 'info');
           connectToRoom(scannedRoomId);

@@ -1,0 +1,218 @@
+import type { DeviceIdentity, PairedDevice } from '../types/transfer';
+import { detectDeviceName, detectDeviceType } from './format';
+
+export const IDENTITY_STORAGE_KEY = '2cdrop_identity';
+export const PAIRED_DEVICES_STORAGE_KEY = '2cdrop_paired_devices';
+export const TAB_LOCK_CHANNEL_NAME = '2cdrop_tab_lock';
+export const PAIRING_PIN_TTL_MS = 2 * 60 * 1000; // 2 minutes
+
+const URL_SAFE_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+function generateUrlSafeRandom(length = 10): string {
+  const bytes = new Uint8Array(length);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let out = '';
+  for (let i = 0; i < length; i += 1) {
+    out += URL_SAFE_CHARS[bytes[i] % URL_SAFE_CHARS.length];
+  }
+  return out;
+}
+
+export function generatePairingPin(): string {
+  const bytes = new Uint32Array(1);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    bytes[0] = Math.floor(Math.random() * 1_000_000);
+  }
+  return String(bytes[0] % 1_000_000).padStart(6, '0');
+}
+
+export function generateTrustToken(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${generateUrlSafeRandom(16)}-${generateUrlSafeRandom(16)}`;
+}
+
+function normalizeBinaryDeviceType(raw: unknown): 'desktop' | 'mobile' {
+  if (raw === 'mobile' || raw === 'tablet') return 'mobile';
+  if (raw === 'desktop') return 'desktop';
+  const detected = detectDeviceType();
+  return detected === 'desktop' ? 'desktop' : 'mobile';
+}
+
+export function loadOrCreateIdentity(): DeviceIdentity {
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(IDENTITY_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<DeviceIdentity>;
+        if (
+          typeof parsed.deviceId === 'string' &&
+          parsed.deviceId.startsWith('2cdrop-') &&
+          parsed.deviceId.length >= 12
+        ) {
+          const identity: DeviceIdentity = {
+            deviceId: parsed.deviceId,
+            deviceName:
+              typeof parsed.deviceName === 'string' && parsed.deviceName.trim()
+                ? parsed.deviceName.trim().slice(0, 40)
+                : detectDeviceName(),
+            deviceType: normalizeBinaryDeviceType(parsed.deviceType),
+          };
+          return identity;
+        }
+      }
+    } catch {
+      // Fall through to creating a fresh identity
+    }
+  }
+
+  const fresh: DeviceIdentity = {
+    deviceId: `2cdrop-${generateUrlSafeRandom(10)}`,
+    deviceName: detectDeviceName(),
+    deviceType: detectDeviceType() === 'desktop' ? 'desktop' : 'mobile',
+  };
+
+  try {
+    localStorage.setItem(IDENTITY_STORAGE_KEY, JSON.stringify(fresh));
+  } catch {
+    // Ignore storage errors
+  }
+
+  return fresh;
+}
+
+export function saveIdentity(identity: DeviceIdentity): DeviceIdentity {
+  const sanitized: DeviceIdentity = {
+    deviceId: identity.deviceId,
+    deviceName: identity.deviceName.trim().slice(0, 40) || detectDeviceName(),
+    deviceType: normalizeBinaryDeviceType(identity.deviceType),
+  };
+  try {
+    localStorage.setItem(IDENTITY_STORAGE_KEY, JSON.stringify(sanitized));
+  } catch {
+    // Ignore storage errors
+  }
+  return sanitized;
+}
+
+export function loadPairedDevices(): PairedDevice[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(PAIRED_DEVICES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is PairedDevice => {
+        if (!item || typeof item !== 'object') return false;
+        const d = item as Partial<PairedDevice>;
+        return (
+          typeof d.peerId === 'string' &&
+          d.peerId.trim().length > 0 &&
+          typeof d.trustToken === 'string' &&
+          d.trustToken.trim().length > 0
+        );
+      })
+      .map((d) => ({
+        peerId: d.peerId.trim(),
+        name: typeof d.name === 'string' && d.name.trim() ? d.name.trim().slice(0, 40) : 'Thiết bị đã ghép đôi',
+        deviceType: d.deviceType === 'mobile' ? 'mobile' : 'desktop',
+        trustToken: d.trustToken,
+        autoAccept: d.autoAccept !== false,
+        lastConnected: typeof d.lastConnected === 'number' ? d.lastConnected : Date.now(),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export function savePairedDevices(devices: PairedDevice[]): void {
+  try {
+    localStorage.setItem(PAIRED_DEVICES_STORAGE_KEY, JSON.stringify(devices));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function upsertPairedDevice(
+  current: PairedDevice[],
+  entry: PairedDevice
+): PairedDevice[] {
+  const next = current.filter((d) => d.peerId !== entry.peerId);
+  next.unshift({
+    ...entry,
+    name: entry.name.trim().slice(0, 40) || 'Thiết bị đã ghép đôi',
+    deviceType: entry.deviceType === 'mobile' ? 'mobile' : 'desktop',
+    autoAccept: entry.autoAccept !== false,
+    lastConnected: entry.lastConnected || Date.now(),
+  });
+  savePairedDevices(next);
+  return next;
+}
+
+export function removePairedDevice(current: PairedDevice[], peerId: string): PairedDevice[] {
+  const next = current.filter((d) => d.peerId !== peerId);
+  savePairedDevices(next);
+  return next;
+}
+
+export function buildPairUrl(deviceId: string, pin: string): string {
+  if (typeof window === 'undefined') return '';
+  return `${window.location.origin}/?pair=${encodeURIComponent(deviceId)}&pin=${encodeURIComponent(pin)}`;
+}
+
+export function extractPairPayloadFromScan(
+  raw: string
+): { pairId: string; pin: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  try {
+    const parsed = new URL(trimmed);
+    const pairId = parsed.searchParams.get('pair')?.trim();
+    const pin = parsed.searchParams.get('pin')?.trim();
+    if (pairId && pin && /^\d{6}$/.test(pin)) {
+      return { pairId, pin };
+    }
+  } catch {
+    // Check regex fallback for relative/query payloads
+  }
+
+  const pairMatch = trimmed.match(/[?&]pair=([^&#\s]+)/i);
+  const pinMatch = trimmed.match(/[?&]pin=(\d{6})/i);
+  if (pairMatch?.[1] && pinMatch?.[1]) {
+    try {
+      return {
+        pairId: decodeURIComponent(pairMatch[1]),
+        pin: pinMatch[1],
+      };
+    } catch {
+      return {
+        pairId: pairMatch[1],
+        pin: pinMatch[1],
+      };
+    }
+  }
+
+  return null;
+}
+
+export function cleanPairParamsFromUrl(): void {
+  if (typeof window === 'undefined') return;
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has('pair') && !url.searchParams.has('pin')) return;
+  url.searchParams.delete('pair');
+  url.searchParams.delete('pin');
+  const nextSearch = url.searchParams.toString();
+  const cleanUrl = `${url.pathname}${nextSearch ? `?${nextSearch}` : ''}${url.hash}`;
+  window.history.replaceState({}, '', cleanUrl);
+}

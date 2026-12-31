@@ -67,8 +67,77 @@ export interface StagedBatch {
 
 export type FilterTab = 'all' | 'files' | 'text';
 
+export interface DeviceIdentity {
+  deviceId: string;
+  deviceName: string;
+  deviceType: 'desktop' | 'mobile';
+}
+
+export interface PairedDevice {
+  peerId: string;
+  name: string;
+  deviceType: 'desktop' | 'mobile';
+  trustToken: string;
+  autoAccept: boolean;
+  lastConnected: number;
+}
+
+export interface PairingPinSession {
+  pin: string;
+  expiresAt: number;
+  qrUrl: string;
+}
+
+export interface PendingAuthPrompt {
+  deviceId: string;
+  deviceName: string;
+  deviceType: 'desktop' | 'mobile';
+  reason: 'unknown' | 'token_mismatch';
+}
+
 // Wire protocol control messages (sent as UTF-8 JSON strings in raw DataChannel mode)
 export type ControlMessage =
+  | {
+      type: 'PAIR_REQ';
+      pin: string;
+      deviceId: string;
+      deviceName: string;
+      deviceType: 'desktop' | 'mobile';
+    }
+  | {
+      type: 'PAIR_OK';
+      trustToken: string;
+      deviceId: string;
+      deviceName: string;
+      deviceType: 'desktop' | 'mobile';
+    }
+  | {
+      type: 'PAIR_REJECT';
+      reason: string;
+    }
+  | {
+      type: 'AUTH_HELLO';
+      deviceId: string;
+      trustToken: string;
+      deviceName: string;
+      deviceType?: 'desktop' | 'mobile';
+    }
+  | {
+      type: 'AUTH_OK';
+      deviceId: string;
+      deviceName: string;
+      deviceType?: 'desktop' | 'mobile';
+    }
+  | {
+      type: 'AUTH_FAIL';
+      reason: string;
+    }
+  | {
+      type: 'PING';
+    }
+  | {
+      type: 'PONG';
+    }
   | {
       type: 'hello';
       deviceName: string;
