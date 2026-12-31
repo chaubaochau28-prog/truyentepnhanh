@@ -130,6 +130,9 @@ export function loadPairedDevices(): PairedDevice[] {
         autoAccept: d.autoAccept !== false,
         lastConnected: typeof d.lastConnected === 'number' ? d.lastConnected : Date.now(),
         ...(d.source === 'qr' || d.source === 'lan' ? { source: d.source } : {}),
+        ...(typeof d.lastTransportId === 'string' && d.lastTransportId.trim().startsWith('2cdrop-')
+          ? { lastTransportId: d.lastTransportId.trim() }
+          : {}),
       }));
   } catch {
     return [];
@@ -151,6 +154,8 @@ export function upsertPairedDevice(
   const existing = current.find((d) => d.peerId === entry.peerId);
   const next = current.filter((d) => d.peerId !== entry.peerId);
   const resolvedSource = entry.source ?? existing?.source;
+  const resolvedTransport =
+    entry.lastTransportId !== undefined ? entry.lastTransportId : existing?.lastTransportId;
   next.unshift({
     ...entry,
     name: entry.name.trim().slice(0, 40) || 'Thiết bị đã ghép đôi',
@@ -158,6 +163,9 @@ export function upsertPairedDevice(
     autoAccept: entry.autoAccept !== false,
     lastConnected: entry.lastConnected || Date.now(),
     ...(resolvedSource ? { source: resolvedSource } : {}),
+    ...(resolvedTransport && resolvedTransport.startsWith('2cdrop-')
+      ? { lastTransportId: resolvedTransport }
+      : {}),
   });
   savePairedDevices(next);
   return next;

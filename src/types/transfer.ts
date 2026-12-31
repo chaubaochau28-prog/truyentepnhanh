@@ -81,6 +81,7 @@ export interface PairedDevice {
   autoAccept: boolean;
   lastConnected: number;
   source?: 'qr' | 'lan';
+  lastTransportId?: string;
 }
 
 export interface PairingPinSession {

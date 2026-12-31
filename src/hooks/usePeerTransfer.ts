@@ -42,10 +42,16 @@ const UI_UPDATE_INTERVAL_MS = 100;
 
 const HEARTBEAT_INTERVAL_MS = 15000;
 const HEARTBEAT_TIMEOUT_MS = 5000;
+const WAKE_PING_TIMEOUT_MS = 3500;
 const BACKOFF_DELAYS_MS = [1200, 2500, 5000, 10000, 18000, 25000];
 const MAX_ID_COLLISION_RETRIES = 1;
-const ID_COLLISION_RETRY_DELAY_MS = 600;
+const ID_COLLISION_RETRY_DELAY_MS = 500;
 const ZOMBIE_ID_RECLAIM_DELAY_MS = 45000;
+const FALLBACK_SLOT_INDICES = [1, 2, 3] as const;
+const PROBE_STAGGER_MS = 180;
+const PROBE_TIMEOUT_MS = 7500;
+const AUTH_RETRY_DELAYS_MS = [700, 2200] as const;
+const GLARE_WINDOW_MS = 12000;
 
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -54,6 +60,14 @@ const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun3.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
+
+function getDeterministicSlotId(baseId: string, slotIndex: number): string {
+  return slotIndex === 0 ? baseId : `${baseId}-${slotIndex}`;
+}
+
+function getDeterministicTransportIds(baseId: string): string[] {
+  return [baseId, ...FALLBACK_SLOT_INDICES.map((idx) => getDeterministicSlotId(baseId, idx))];
+}
 
 function createFallbackTransportId(baseId: string): string {
   const bytes = new Uint8Array(4);
@@ -108,8 +122,16 @@ interface PeerSlot {
   openedAt: number;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
   pongTimer: ReturnType<typeof setTimeout> | null;
+  authRetryTimers: ReturnType<typeof setTimeout>[];
   awaitingPong: boolean;
+  cancelledProbe?: boolean;
   pairPin?: string;
+}
+
+interface ProbeGroup {
+  timers: ReturnType<typeof setTimeout>[];
+  pendingTimers: number;
+  conns: Map<string, { conn: DataConnection; slot: PeerSlot | null; timeout: ReturnType<typeof setTimeout> }>;
 }
 
 interface PendingAuthInternal extends PendingAuthPrompt {
@@ -253,11 +275,13 @@ export function usePeerTransfer({
   const connectingSetRef = useRef<Set<string>>(new Set());
   const [dialPeerId, setDialPeerId] = useState<string>(() => identity.deviceId);
   const idCollisionRetriesRef = useRef(0);
+  const fallbackSlotIndexRef = useRef(0);
   const idRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reclaimTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const usingFallbackTransportRef = useRef(false);
   const transportPeerIdRef = useRef<string>(identity.deviceId);
   const liveTransportIdsRef = useRef<Map<string, string>>(new Map());
+  const probeMapRef = useRef<Map<string, ProbeGroup>>(new Map());
   const otherTabAliveRef = useRef(false);
   const pairPinExpiryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingUrlPairRef = useRef<{ pairId: string; pin: string; transportId?: string } | null>(null);
@@ -424,8 +448,43 @@ export function usePeerTransfer({
       clearTimeout(slot.pongTimer);
       slot.pongTimer = null;
     }
+    if (slot.authRetryTimers.length > 0) {
+      slot.authRetryTimers.forEach((t) => clearTimeout(t));
+      slot.authRetryTimers = [];
+    }
     slot.awaitingPong = false;
   }, []);
+
+  const cancelProbesForPeer = useCallback(
+    (peerId: string, keepConn?: DataConnection) => {
+      const group = probeMapRef.current.get(peerId);
+      if (!group) return;
+      group.timers.forEach((t) => clearTimeout(t));
+      group.timers = [];
+      group.pendingTimers = 0;
+      group.conns.forEach(({ conn, slot, timeout }) => {
+        clearTimeout(timeout);
+        if (keepConn && conn === keepConn) return;
+        if (slot) {
+          slot.cancelledProbe = true;
+          stopSlotTimers(slot);
+        }
+        try {
+          conn.close();
+        } catch {
+          // Ignore
+        }
+      });
+      group.conns.clear();
+      probeMapRef.current.delete(peerId);
+    },
+    [stopSlotTimers]
+  );
+
+  const cancelAllProbes = useCallback(() => {
+    const keys = Array.from(probeMapRef.current.keys());
+    keys.forEach((peerId) => cancelProbesForPeer(peerId));
+  }, [cancelProbesForPeer]);
 
   const clearReconnectTimer = useCallback((peerId: string) => {
     const existing = reconnectTimersRef.current.get(peerId);
@@ -533,26 +592,48 @@ export function usePeerTransfer({
 
   const markSlotAuthenticated = useCallback(
     (slot: PeerSlot, deviceName: string, deviceType: 'desktop' | 'mobile') => {
+      if (slot.authRetryTimers.length > 0) {
+        slot.authRetryTimers.forEach((t) => clearTimeout(t));
+        slot.authRetryTimers = [];
+      }
       slot.authenticated = true;
+      slot.cancelledProbe = false;
       slot.deviceName = deviceName || slot.deviceName;
       slot.deviceType = deviceType;
+
+      const remoteTransportId = slot.conn.peer?.trim();
+      if (remoteTransportId && remoteTransportId.startsWith('2cdrop-')) {
+        liveTransportIdsRef.current.set(slot.remoteId, remoteTransportId);
+      }
+
+      // Stop all sibling multi-slot probes for this peer immediately
+      cancelProbesForPeer(slot.remoteId, slot.conn);
       connectingSetRef.current.delete(slot.remoteId);
       clearReconnectTimer(slot.remoteId);
       backoffAttemptsRef.current.set(slot.remoteId, 0);
       manualDisconnectRef.current.delete(slot.remoteId);
 
       // Deduplicate any previous open connection for the exact same remote peerId
-      // with deterministic tie-breaking to eliminate simultaneous-open glare between PC & iOS.
+      // with transport-aware glare tie-breaking so simultaneous Windows <-> iOS opens
+      // never accidentally close both sides.
       const existing = peerSlotsRef.current.get(slot.remoteId);
       if (existing && existing !== slot) {
+        const sameTransport = existing.conn.peer === slot.conn.peer;
         const isGlareRace =
+          sameTransport &&
           existing.authenticated &&
           existing.conn.open &&
-          Math.abs(slot.openedAt - existing.openedAt) < 4000;
+          Math.abs(slot.openedAt - existing.openedAt) < GLARE_WINDOW_MS;
         if (isGlareRace) {
-          const preferOutbound = identityRef.current.deviceId > slot.remoteId;
-          const keepExisting = existing.initiatedByMe === preferOutbound;
+          let keepExisting = false;
+          if (existing.initiatedByMe === slot.initiatedByMe) {
+            keepExisting = true;
+          } else {
+            const preferOutbound = identityRef.current.deviceId > slot.remoteId;
+            keepExisting = existing.initiatedByMe === preferOutbound;
+          }
           if (keepExisting) {
+            slot.cancelledProbe = true;
             stopSlotTimers(slot);
             try {
               slot.conn.close();
@@ -563,6 +644,7 @@ export function usePeerTransfer({
             return;
           }
         }
+        existing.cancelledProbe = true;
         stopSlotTimers(existing);
         try {
           existing.conn.close();
@@ -591,7 +673,7 @@ export function usePeerTransfer({
       }
       syncOnlineState();
     },
-    [clearReconnectTimer, startSlotHeartbeat, stopSlotTimers, syncOnlineState]
+    [cancelProbesForPeer, clearReconnectTimer, startSlotHeartbeat, stopSlotTimers, syncOnlineState]
   );
 
   const handleControlMessage = useCallback(
@@ -647,6 +729,7 @@ export function usePeerTransfer({
           autoAccept: true,
           lastConnected: Date.now(),
           source: 'qr',
+          lastTransportId: slot.conn.peer || remoteId,
         });
 
         clearPairingSession();
@@ -683,6 +766,7 @@ export function usePeerTransfer({
           autoAccept: true,
           lastConnected: Date.now(),
           source: 'qr',
+          lastTransportId: slot.conn.peer || remoteId,
         });
 
         cleanPairParamsFromUrl();
@@ -711,27 +795,47 @@ export function usePeerTransfer({
         const incomingId = msg.deviceId || slot.remoteId;
         const incomingName = msg.deviceName || 'Thiết bị kết nối';
         const incomingType: 'desktop' | 'mobile' = msg.deviceType === 'mobile' ? 'mobile' : 'desktop';
+        const remoteTransport = slot.conn.peer || incomingId;
         slot.remoteId = incomingId;
         slot.deviceName = incomingName;
         slot.deviceType = incomingType;
 
         const trusted = pairedDevicesRef.current.find((d) => d.peerId === incomingId);
         if (trusted && msg.trustToken && trusted.trustToken === msg.trustToken) {
-          persistPairedList({
-            ...trusted,
-            name: incomingName || trusted.name,
-            deviceType: incomingType,
-            lastConnected: Date.now(),
-          });
+          // Reply idempotently so retried AUTH_HELLO packets always complete the handshake
           sendControl(slot.conn, {
             type: 'AUTH_OK',
             deviceId: identityRef.current.deviceId,
             deviceName: identityRef.current.deviceName,
             deviceType: identityRef.current.deviceType,
           });
-          markSlotAuthenticated(slot, incomingName, incomingType);
+          const now = Date.now();
+          if (
+            trusted.name !== (incomingName || trusted.name) ||
+            trusted.deviceType !== incomingType ||
+            trusted.lastTransportId !== remoteTransport ||
+            now - trusted.lastConnected > 5000
+          ) {
+            persistPairedList({
+              ...trusted,
+              name: incomingName || trusted.name,
+              deviceType: incomingType,
+              lastConnected: now,
+              lastTransportId: remoteTransport,
+            });
+          }
+          if (!slot.authenticated) {
+            markSlotAuthenticated(slot, incomingName, incomingType);
+          }
           return;
         }
+
+        // Avoid stacking duplicate manual auth prompts when AUTH_HELLO retries on the same slot
+        let alreadyPending = false;
+        pendingAuthSlotsRef.current.forEach((pendingSlot) => {
+          if (pendingSlot === slot) alreadyPending = true;
+        });
+        if (alreadyPending) return;
 
         // Token missing or mismatched -> hold unauthenticated until user confirms or blocks
         const slotKey = createTransferId();
@@ -750,6 +854,7 @@ export function usePeerTransfer({
         const remoteId = msg.deviceId || slot.remoteId;
         const remoteName = msg.deviceName || slot.deviceName || 'Thiết bị kết nối';
         const remoteType: 'desktop' | 'mobile' = msg.deviceType === 'mobile' ? 'mobile' : 'desktop';
+        const remoteTransport = slot.conn.peer || remoteId;
         slot.remoteId = remoteId;
 
         const trusted = pairedDevicesRef.current.find((d) => d.peerId === remoteId);
@@ -764,6 +869,7 @@ export function usePeerTransfer({
             autoAccept: true,
             lastConnected: Date.now(),
             source: msg.source || trusted?.source || 'lan',
+            lastTransportId: remoteTransport,
           });
           if (isNewPairing) {
             onNotifyRef.current(`Đã kết nối & ghi nhớ thiết bị ${remoteName}`, 'success');
@@ -774,6 +880,7 @@ export function usePeerTransfer({
             name: remoteName || trusted.name,
             deviceType: remoteType,
             lastConnected: Date.now(),
+            lastTransportId: remoteTransport,
           });
         }
         markSlotAuthenticated(slot, remoteName, remoteType);
@@ -1077,8 +1184,13 @@ export function usePeerTransfer({
     (
       conn: DataConnection,
       remoteId: string,
-      options: { initiatedByMe: boolean; purpose: 'auth' | 'pair'; pairPin?: string }
-    ) => {
+      options: {
+        initiatedByMe: boolean;
+        purpose: 'auth' | 'pair';
+        pairPin?: string;
+        onProbeFinished?: (slot: PeerSlot) => void;
+      }
+    ): PeerSlot => {
       const slot: PeerSlot = {
         conn,
         remoteId,
@@ -1092,12 +1204,52 @@ export function usePeerTransfer({
         openedAt: Date.now(),
         heartbeatTimer: null,
         pongTimer: null,
+        authRetryTimers: [],
         awaitingPong: false,
+        cancelledProbe: false,
         pairPin: options.pairPin,
       };
 
+      const sendAuthHello = () => {
+        if (!mountedRef.current || !conn.open || slot.authenticated || slot.cancelledProbe) return;
+        const trusted = pairedDevicesRef.current.find((d) => d.peerId === slot.remoteId);
+        sendControl(conn, {
+          type: 'AUTH_HELLO',
+          deviceId: identityRef.current.deviceId,
+          trustToken: trusted?.trustToken || '',
+          deviceName: identityRef.current.deviceName,
+          deviceType: identityRef.current.deviceType,
+        });
+      };
+
+      const sendPairReq = () => {
+        if (
+          !mountedRef.current ||
+          !conn.open ||
+          slot.authenticated ||
+          slot.cancelledProbe ||
+          !options.pairPin
+        ) {
+          return;
+        }
+        sendControl(conn, {
+          type: 'PAIR_REQ',
+          pin: options.pairPin,
+          deviceId: identityRef.current.deviceId,
+          deviceName: identityRef.current.deviceName,
+          deviceType: identityRef.current.deviceType,
+        });
+      };
+
+      let didFinishProbe = false;
+      const notifyProbeFinishedOnce = () => {
+        if (didFinishProbe) return;
+        didFinishProbe = true;
+        options.onProbeFinished?.(slot);
+      };
+
       const onOpen = () => {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || slot.cancelledProbe) return;
         const dc = getUnderlyingDataChannel(conn);
         if (dc) {
           try {
@@ -1109,32 +1261,25 @@ export function usePeerTransfer({
         }
 
         if (options.purpose === 'pair' && options.pairPin) {
-          sendControl(conn, {
-            type: 'PAIR_REQ',
-            pin: options.pairPin,
-            deviceId: identityRef.current.deviceId,
-            deviceName: identityRef.current.deviceName,
-            deviceType: identityRef.current.deviceType,
-          });
+          sendPairReq();
+          const retry = setTimeout(sendPairReq, 850);
+          slot.authRetryTimers.push(retry);
           return;
         }
 
         // Every non-pairing DataChannel immediately sends AUTH_HELLO as its very first packet
+        // with short retries in case iOS Safari drops the initial packet right on open.
         if (options.initiatedByMe) {
-          const trusted = pairedDevicesRef.current.find((d) => d.peerId === remoteId);
-          sendControl(conn, {
-            type: 'AUTH_HELLO',
-            deviceId: identityRef.current.deviceId,
-            trustToken: trusted?.trustToken || '',
-            deviceName: identityRef.current.deviceName,
-            deviceType: identityRef.current.deviceType,
+          sendAuthHello();
+          AUTH_RETRY_DELAYS_MS.forEach((delay) => {
+            const retry = setTimeout(sendAuthHello, delay);
+            slot.authRetryTimers.push(retry);
           });
         }
       };
 
       const onClose = () => {
         stopSlotTimers(slot);
-        connectingSetRef.current.delete(remoteId);
 
         // Remove from pending auth prompts if applicable
         pendingAuthSlotsRef.current.forEach((pendingSlot, key) => {
@@ -1143,6 +1288,11 @@ export function usePeerTransfer({
             setPendingAuthPrompt((prev) => (prev?.slotKey === key ? null : prev));
           }
         });
+
+        // Losing sibling probe or superseded glare connection -> ignore cleanly
+        if (slot.cancelledProbe) {
+          return;
+        }
 
         const isCurrentSlot = peerSlotsRef.current.get(slot.remoteId) === slot;
         if (isCurrentSlot) {
@@ -1162,6 +1312,12 @@ export function usePeerTransfer({
           }
         }
 
+        if (options.onProbeFinished && !isCurrentSlot) {
+          notifyProbeFinishedOnce();
+          return;
+        }
+
+        connectingSetRef.current.delete(slot.remoteId);
         syncOnlineState();
 
         // Schedule exponential backoff auto-reconnect for paired devices unless user manually disconnected
@@ -1175,7 +1331,15 @@ export function usePeerTransfer({
       };
 
       const onError = () => {
-        connectingSetRef.current.delete(remoteId);
+        if (slot.cancelledProbe) return;
+        if (options.onProbeFinished && !slot.authenticated) {
+          notifyProbeFinishedOnce();
+          return;
+        }
+        if (peerSlotsRef.current.get(slot.remoteId) !== slot) {
+          return;
+        }
+        connectingSetRef.current.delete(slot.remoteId);
         syncOnlineState();
       };
 
@@ -1189,6 +1353,7 @@ export function usePeerTransfer({
       if (conn.open) {
         onOpen();
       }
+      return slot;
     },
     [handleIncomingData, sendControl, stopSlotTimers, syncOnlineState, updateFileActivity]
   );
@@ -1221,55 +1386,138 @@ export function usePeerTransfer({
       if (!peer || peer.destroyed || !peer.open || !mountedRef.current) return;
       if (peerId === identityRef.current.deviceId) return;
       if (peerSlotsRef.current.get(peerId)?.conn.open) return;
-      if (connectingSetRef.current.has(peerId)) return;
 
       if (resetBackoff) {
         backoffAttemptsRef.current.set(peerId, 0);
         clearReconnectTimer(peerId);
         manualDisconnectRef.current.delete(peerId);
+        cancelProbesForPeer(peerId);
+      } else if (probeMapRef.current.has(peerId) || connectingSetRef.current.has(peerId)) {
+        return;
       }
 
-      const dialTarget = liveTransportIdsRef.current.get(peerId) || peerId;
+      // Build ordered, deduplicated candidate PeerJS IDs:
+      // 1. Live LAN sighting ID (fastest when on same Wi-Fi)
+      // 2. Last remembered transport slot from 2cdrop_paired_devices
+      // 3. Base canonical deviceId + deterministic fallback slots (-1, -2, -3)
+      const pairedEntry = pairedDevicesRef.current.find((d) => d.peerId === peerId);
+      const rawCandidates = [
+        liveTransportIdsRef.current.get(peerId),
+        pairedEntry?.lastTransportId,
+        ...getDeterministicTransportIds(peerId),
+      ];
+      const candidates: string[] = [];
+      for (const raw of rawCandidates) {
+        const clean = raw?.trim();
+        if (clean && clean !== identityRef.current.deviceId && !candidates.includes(clean)) {
+          candidates.push(clean);
+        }
+      }
+      if (candidates.length === 0) return;
+
+      const group: ProbeGroup = {
+        timers: [],
+        pendingTimers: candidates.length,
+        conns: new Map(),
+      };
+      probeMapRef.current.set(peerId, group);
       connectingSetRef.current.add(peerId);
       syncOnlineState();
 
-      try {
-        const conn = peer.connect(dialTarget, {
-          reliable: true,
-          serialization: 'raw',
-        });
-
-        const connectTimeout = setTimeout(() => {
-          if (!conn.open && connectingSetRef.current.has(peerId)) {
-            connectingSetRef.current.delete(peerId);
-            if (dialTarget !== peerId) {
-              liveTransportIdsRef.current.delete(peerId);
-            }
-            try {
-              conn.close();
-            } catch {
-              // Ignore
-            }
-            syncOnlineState();
-            scheduleReconnect(peerId);
-          }
-        }, 9000);
-
-        conn.on('open', () => clearTimeout(connectTimeout));
-        conn.on('close', () => clearTimeout(connectTimeout));
-        conn.on('error', () => clearTimeout(connectTimeout));
-
-        setupSlot(conn, peerId, { initiatedByMe: true, purpose: 'auth' });
-      } catch {
+      const checkAllProbesDone = () => {
+        if (probeMapRef.current.get(peerId) !== group) return;
+        if (group.pendingTimers > 0 || group.conns.size > 0) return;
+        probeMapRef.current.delete(peerId);
         connectingSetRef.current.delete(peerId);
-        if (dialTarget !== peerId) {
-          liveTransportIdsRef.current.delete(peerId);
-        }
         syncOnlineState();
-        scheduleReconnect(peerId);
-      }
+        if (
+          mountedRef.current &&
+          !peerSlotsRef.current.get(peerId)?.conn.open &&
+          !manualDisconnectRef.current.has(peerId)
+        ) {
+          scheduleReconnect(peerId);
+        }
+      };
+
+      const launchProbe = (targetId: string) => {
+        if (
+          !mountedRef.current ||
+          peerRef.current !== peer ||
+          peer.destroyed ||
+          !peer.open ||
+          probeMapRef.current.get(peerId) !== group ||
+          peerSlotsRef.current.get(peerId)?.conn.open
+        ) {
+          checkAllProbesDone();
+          return;
+        }
+
+        const finishOne = (markStale: boolean) => {
+          const entry = group.conns.get(targetId);
+          if (!entry) return;
+          clearTimeout(entry.timeout);
+          group.conns.delete(targetId);
+          if (markStale && targetId !== peerId && liveTransportIdsRef.current.get(peerId) === targetId) {
+            liveTransportIdsRef.current.delete(peerId);
+          }
+          checkAllProbesDone();
+        };
+
+        try {
+          const conn = peer.connect(targetId, {
+            reliable: true,
+            serialization: 'raw',
+          });
+
+          const timeout = setTimeout(() => {
+            if (!conn.open) {
+              const entry = group.conns.get(targetId);
+              if (entry?.slot) {
+                entry.slot.cancelledProbe = true;
+                stopSlotTimers(entry.slot);
+              }
+              try {
+                conn.close();
+              } catch {
+                // Ignore
+              }
+              finishOne(true);
+            }
+          }, PROBE_TIMEOUT_MS);
+
+          const entry = { conn, slot: null as PeerSlot | null, timeout };
+          group.conns.set(targetId, entry);
+
+          conn.on('open', () => clearTimeout(timeout));
+
+          entry.slot = setupSlot(conn, peerId, {
+            initiatedByMe: true,
+            purpose: 'auth',
+            onProbeFinished: () => finishOne(false),
+          });
+        } catch {
+          if (targetId !== peerId && liveTransportIdsRef.current.get(peerId) === targetId) {
+            liveTransportIdsRef.current.delete(peerId);
+          }
+          checkAllProbesDone();
+        }
+      };
+
+      candidates.forEach((targetId, idx) => {
+        if (idx === 0) {
+          group.pendingTimers -= 1;
+          launchProbe(targetId);
+        } else {
+          const timer = setTimeout(() => {
+            if (probeMapRef.current.get(peerId) !== group) return;
+            group.pendingTimers = Math.max(0, group.pendingTimers - 1);
+            launchProbe(targetId);
+          }, idx * PROBE_STAGGER_MS);
+          group.timers.push(timer);
+        }
+      });
     },
-    [clearReconnectTimer, scheduleReconnect, setupSlot, syncOnlineState]
+    [cancelProbesForPeer, clearReconnectTimer, scheduleReconnect, setupSlot, stopSlotTimers, syncOnlineState]
   );
 
   const notifyPairedPeerSighting = useCallback(
@@ -1287,9 +1535,6 @@ export function usePeerTransfer({
       // If this remembered device just appeared on Wi-Fi/LAN (or switched fallback transport ID),
       // immediately cancel backoff and dial its live reachable PeerJS ID.
       if (!connectingSetRef.current.has(canonicalPeerId) || prevTransport !== cleanTransport) {
-        if (prevTransport && prevTransport !== cleanTransport) {
-          connectingSetRef.current.delete(canonicalPeerId);
-        }
         dialPairedPeerRef.current(canonicalPeerId, true);
       }
     },
@@ -1410,6 +1655,7 @@ export function usePeerTransfer({
 
   const destroyPeer = useCallback(() => {
     clearAllReconnectTimers();
+    cancelAllProbes();
     if (idRetryTimerRef.current) {
       clearTimeout(idRetryTimerRef.current);
       idRetryTimerRef.current = null;
@@ -1419,6 +1665,7 @@ export function usePeerTransfer({
       reclaimTimerRef.current = null;
     }
     peerSlotsRef.current.forEach((slot) => {
+      slot.cancelledProbe = true;
       stopSlotTimers(slot);
       try {
         slot.conn.close();
@@ -1428,6 +1675,7 @@ export function usePeerTransfer({
     });
     peerSlotsRef.current.clear();
     pendingAuthSlotsRef.current.forEach((slot) => {
+      slot.cancelledProbe = true;
       stopSlotTimers(slot);
       try {
         slot.conn.close();
@@ -1450,16 +1698,17 @@ export function usePeerTransfer({
       }
       peerRef.current = null;
     }
-  }, [clearAllReconnectTimers, stopSlotTimers]);
+  }, [cancelAllProbes, clearAllReconnectTimers, stopSlotTimers]);
 
-  const initPersistentPeer = useCallback((overrideTransportId?: string) => {
+  const initPersistentPeer = useCallback((overrideTransportId?: string, slotIndex = 0) => {
     destroyPeer();
     setErrorMessage(null);
     setConnectionState('initializing');
 
     const myId = identityRef.current.deviceId;
-    const desiredPeerId = overrideTransportId || myId;
+    const desiredPeerId = overrideTransportId || getDeterministicSlotId(myId, slotIndex);
     const isFallback = desiredPeerId !== myId;
+    fallbackSlotIndexRef.current = slotIndex;
     usingFallbackTransportRef.current = isFallback;
     transportPeerIdRef.current = desiredPeerId;
     setDialPeerId(desiredPeerId);
@@ -1515,20 +1764,22 @@ export function usePeerTransfer({
       }
 
       // Silently auto-connect to every saved device in 2cdrop_paired_devices
+      // probing base ID + deterministic slots (-1, -2, -3) + cached transportId
       reconnectAllPaired(true);
 
-      // If running temporarily on a fallback transport ID because PeerJS cloud held a stale
-      // zombie socket after reload/iOS wake, quietly reclaim the exact fixed deviceId when idle.
+      // If running temporarily on a fallback slot because PeerJS cloud held a stale
+      // zombie socket after reload/iOS wake, quietly reclaim the exact fixed deviceId when completely idle.
       if (isFallback) {
         reclaimTimerRef.current = setTimeout(() => {
           if (!mountedRef.current || peerRef.current !== peer) return;
           if (
             document.visibilityState === 'visible' &&
             peerSlotsRef.current.size === 0 &&
+            connectingSetRef.current.size === 0 &&
             !pairingSessionRef.current
           ) {
             idCollisionRetriesRef.current = 0;
-            initPersistentPeer();
+            initPersistentPeer(undefined, 0);
           }
         }, ZOMBIE_ID_RECLAIM_DELAY_MS);
       }
@@ -1558,16 +1809,13 @@ export function usePeerTransfer({
       const errType = (err as { type?: string }).type;
 
       // Fast F5 / iOS Safari zombie socket collision handling:
-      // Retry the exact fixed deviceId up to 3 times (1.5s apart).
+      // 1 quick retry on base ID, then deterministic slots (-1, -2, -3) so the paired
+      // device can always reach us automatically on subsequent app opens.
       if (errType === 'unavailable-id') {
-        if (!isFallback && idCollisionRetriesRef.current < MAX_ID_COLLISION_RETRIES) {
+        if (slotIndex === 0 && idCollisionRetriesRef.current < MAX_ID_COLLISION_RETRIES) {
           idCollisionRetriesRef.current += 1;
-          const attempt = idCollisionRetriesRef.current;
-          setErrorMessage(
-            `Đang đồng bộ lại định danh thiết bị (lần ${attempt}/${MAX_ID_COLLISION_RETRIES})...`
-          );
           idRetryTimerRef.current = setTimeout(() => {
-            if (mountedRef.current) initPersistentPeer();
+            if (mountedRef.current) initPersistentPeer(undefined, 0);
           }, ID_COLLISION_RETRY_DELAY_MS);
           return;
         }
@@ -1582,30 +1830,75 @@ export function usePeerTransfer({
           return;
         }
 
-        // No second tab exists -> PeerJS cloud still holds the zombie socket after refresh/iOS wake.
-        // Immediately switch to a temporary transport Peer ID so outbound connections, QR pairing,
-        // and LAN discovery work instantaneously while AUTH_HELLO still identifies this device by myId.
+        // Step through deterministic reachable slots (-1, -2, -3) before last-resort random suffix
+        const nextSlotIndex = slotIndex + 1;
+        if (nextSlotIndex <= FALLBACK_SLOT_INDICES.length) {
+          initPersistentPeer(undefined, nextSlotIndex);
+          return;
+        }
+
         const fallbackId = createFallbackTransportId(myId);
-        initPersistentPeer(fallbackId);
+        initPersistentPeer(fallbackId, nextSlotIndex);
         return;
       }
 
       if (errType === 'peer-unavailable') {
         const msg = String(err.message || '');
-        connectingSetRef.current.forEach((targetId) => {
-          const cachedTransport = liveTransportIdsRef.current.get(targetId);
-          const matched =
-            msg.includes(targetId) || (cachedTransport ? msg.includes(cachedTransport) : false);
-          if (matched) {
-            connectingSetRef.current.delete(targetId);
-            if (cachedTransport && cachedTransport !== targetId) {
-              liveTransportIdsRef.current.delete(targetId);
+        const match = msg.match(/peer\s+([^\s]+)/i);
+        const failedTargetId = match?.[1]?.trim();
+
+        // First match against active multi-slot probes so one dead slot never kills sibling probes
+        let handledByProbe = false;
+        probeMapRef.current.forEach((group, canonicalId) => {
+          group.conns.forEach((entry, targetId) => {
+            if (failedTargetId ? targetId === failedTargetId : msg.includes(targetId)) {
+              handledByProbe = true;
+              clearTimeout(entry.timeout);
+              if (entry.slot) {
+                entry.slot.cancelledProbe = true;
+                stopSlotTimers(entry.slot);
+              }
+              try {
+                entry.conn.close();
+              } catch {
+                // Ignore
+              }
+              group.conns.delete(targetId);
+              if (targetId !== canonicalId && liveTransportIdsRef.current.get(canonicalId) === targetId) {
+                liveTransportIdsRef.current.delete(canonicalId);
+              }
+              if (group.pendingTimers === 0 && group.conns.size === 0) {
+                probeMapRef.current.delete(canonicalId);
+                connectingSetRef.current.delete(canonicalId);
+                if (
+                  mountedRef.current &&
+                  !peerSlotsRef.current.get(canonicalId)?.conn.open &&
+                  !manualDisconnectRef.current.has(canonicalId) &&
+                  pairedDevicesRef.current.some((d) => d.peerId === canonicalId)
+                ) {
+                  scheduleReconnect(canonicalId);
+                }
+              }
             }
-            if (pairedDevicesRef.current.some((d) => d.peerId === targetId)) {
-              scheduleReconnect(targetId);
-            }
-          }
+          });
         });
+
+        if (!handledByProbe) {
+          connectingSetRef.current.forEach((targetId) => {
+            const cachedTransport = liveTransportIdsRef.current.get(targetId);
+            const matched =
+              msg.includes(targetId) || (cachedTransport ? msg.includes(cachedTransport) : false);
+            if (matched && !probeMapRef.current.has(targetId)) {
+              connectingSetRef.current.delete(targetId);
+              if (cachedTransport && cachedTransport !== targetId) {
+                liveTransportIdsRef.current.delete(targetId);
+              }
+              if (pairedDevicesRef.current.some((d) => d.peerId === targetId)) {
+                scheduleReconnect(targetId);
+              }
+            }
+          });
+        }
         syncOnlineState();
         return;
       }
@@ -1617,7 +1910,7 @@ export function usePeerTransfer({
       setErrorMessage(message);
       setConnectionState('error');
     });
-  }, [connectToRoom, destroyPeer, pairWithQrPayload, reconnectAllPaired, scheduleReconnect, setupSlot, syncOnlineState]);
+  }, [connectToRoom, destroyPeer, pairWithQrPayload, reconnectAllPaired, scheduleReconnect, setupSlot, stopSlotTimers, syncOnlineState]);
 
   // Initial mount: request persistent storage (prevents iOS eviction), read URL params, and boot Peer
   useEffect(() => {
@@ -1647,21 +1940,42 @@ export function usePeerTransfer({
       destroyPeer();
     };
 
-    // Instant reconnect on tab wake / screen unlock, bfcache restore (iOS), or Wi-Fi change
+    // Instant reconnect on tab wake / screen unlock, focus, bfcache restore (iOS), or Wi-Fi change
     const wakeAndReconnect = () => {
       const peer = peerRef.current;
       if (!peer || peer.destroyed) {
-        initPersistentPeer();
+        idCollisionRetriesRef.current = 0;
+        initPersistentPeer(undefined, 0);
         return;
       }
       if (peer.disconnected) {
         try {
           peer.reconnect();
         } catch {
-          initPersistentPeer();
+          idCollisionRetriesRef.current = 0;
+          initPersistentPeer(undefined, 0);
           return;
         }
       }
+      // Quickly probe any already-open slots with a short PING so zombie half-open
+      // DataChannels left over after iOS app switch or Windows sleep recycle fast.
+      peerSlotsRef.current.forEach((slot) => {
+        if (slot.authenticated && slot.conn.open && !slot.awaitingPong) {
+          slot.awaitingPong = true;
+          sendControl(slot.conn, { type: 'PING' });
+          if (slot.pongTimer) clearTimeout(slot.pongTimer);
+          slot.pongTimer = setTimeout(() => {
+            if (slot.awaitingPong) {
+              stopSlotTimers(slot);
+              try {
+                slot.conn.close();
+              } catch {
+                // Ignore; onClose triggers reconnect
+              }
+            }
+          }, WAKE_PING_TIMEOUT_MS);
+        }
+      });
       reconnectAllPaired(true);
     };
 
@@ -1680,6 +1994,7 @@ export function usePeerTransfer({
     window.addEventListener('pagehide', handleCleanShutdown);
     window.addEventListener('beforeunload', handleCleanShutdown);
     window.addEventListener('pageshow', handlePageShow);
+    window.addEventListener('focus', wakeAndReconnect);
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('online', wakeAndReconnect);
 
@@ -1688,6 +2003,7 @@ export function usePeerTransfer({
       window.removeEventListener('pagehide', handleCleanShutdown);
       window.removeEventListener('beforeunload', handleCleanShutdown);
       window.removeEventListener('pageshow', handlePageShow);
+      window.removeEventListener('focus', wakeAndReconnect);
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('online', wakeAndReconnect);
       clearPairingSession();
@@ -1745,6 +2061,7 @@ export function usePeerTransfer({
       autoAccept: true,
       lastConnected: Date.now(),
       source: 'lan',
+      lastTransportId: slot.conn.peer || remoteId,
     });
 
     sendControl(slot.conn, {
@@ -1807,8 +2124,12 @@ export function usePeerTransfer({
     (peerId: string) => {
       manualDisconnectRef.current.add(peerId);
       clearReconnectTimer(peerId);
+      cancelProbesForPeer(peerId);
+      connectingSetRef.current.delete(peerId);
+      liveTransportIdsRef.current.delete(peerId);
       const slot = peerSlotsRef.current.get(peerId);
       if (slot) {
+        slot.cancelledProbe = true;
         stopSlotTimers(slot);
         try {
           slot.conn.close();
@@ -1825,7 +2146,7 @@ export function usePeerTransfer({
       syncOnlineState();
       onNotifyRef.current('Đã hủy ghép đôi thiết bị', 'info');
     },
-    [clearReconnectTimer, stopSlotTimers, syncOnlineState]
+    [cancelProbesForPeer, clearReconnectTimer, stopSlotTimers, syncOnlineState]
   );
 
   const disconnectCurrent = useCallback(() => {
@@ -1833,8 +2154,11 @@ export function usePeerTransfer({
     if (currentId) {
       manualDisconnectRef.current.add(currentId);
       clearReconnectTimer(currentId);
+      cancelProbesForPeer(currentId);
+      connectingSetRef.current.delete(currentId);
       const slot = peerSlotsRef.current.get(currentId);
       if (slot) {
+        slot.cancelledProbe = true;
         stopSlotTimers(slot);
         try {
           slot.conn.close();
@@ -1845,7 +2169,7 @@ export function usePeerTransfer({
       }
     }
     syncOnlineState();
-  }, [clearReconnectTimer, stopSlotTimers, syncOnlineState]);
+  }, [cancelProbesForPeer, clearReconnectTimer, stopSlotTimers, syncOnlineState]);
 
   const regenerateRoom = useCallback(() => {
     idCollisionRetriesRef.current = 0;
