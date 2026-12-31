@@ -342,21 +342,64 @@ export function useLanDiscovery({
   );
 
   // Gather public IPv4/IPv6 tokens (STUN + ipify fallback) to power both dual-stack server matching
-  // and the serverless PeerJS Wi-Fi lobby (works on ais-pre, GitHub Pages, Firebase Hosting, PWAs)
+  // and the serverless PeerJS Wi-Fi lobby (works on ais-pre, GitHub Pages, Firebase Hosting, PWAs).
+  // Automatically retries if initial discovery returned empty/partial tokens or lobby was torn down.
   useEffect(() => {
     let active = true;
-    void gatherNetworkHintsWithFallback(2200).then((hints) => {
-      if (!active) return;
-      stunHintsRef.current = hints;
-      if (modeRef.current === 'ws') {
-        sendWsAnnounce();
-      } else if (modeRef.current === 'http') {
-        void sendHttpAnnounce();
+
+    let dualStackRetries = 0;
+
+    const runDiscoveryProbe = (isBackground = false) => {
+      void gatherNetworkHintsWithFallback(3200).then((hints) => {
+        if (!active || unmountedRef.current) return;
+        if (hints.length > 0) {
+          if (isBackground && hints.length < stunHintsRef.current.length && lobbyRef.current) {
+            lobbyRef.current.refresh();
+            return;
+          }
+          stunHintsRef.current = hints;
+          if (modeRef.current === 'ws') {
+            sendWsAnnounce();
+          } else if (modeRef.current === 'http') {
+            void sendHttpAnnounce();
+          }
+          void initOrUpdateP2pLobby(hints);
+        } else if (!lobbyRef.current) {
+          setP2pStatus('unavailable');
+        }
+      });
+    };
+
+    runDiscoveryProbe(false);
+
+    // Auto-scan background loop so devices opening at different times or recovering from
+    // slow mobile DNS/Wi-Fi always find each other without manual refresh clicks.
+    const autoScanTimer = setInterval(() => {
+      if (!active || unmountedRef.current || document.visibilityState === 'hidden') return;
+      const missingPeers = p2pPeersRef.current.length === 0 && serverPeersRef.current.length === 0;
+      const needsEmptyHints = !lobbyRef.current || stunHintsRef.current.length === 0;
+      const needsDualStack = missingPeers && stunHintsRef.current.length < 2 && dualStackRetries < 3;
+      if (needsEmptyHints || needsDualStack) {
+        if (needsDualStack && !needsEmptyHints) dualStackRetries += 1;
+        runDiscoveryProbe(true);
+      } else if (missingPeers) {
+        lobbyRef.current?.refresh();
+        if (modeRef.current === 'ws' && wsRef.current?.readyState === WebSocket.OPEN) {
+          sendWsAnnounce();
+          try {
+            wsRef.current.send(JSON.stringify({ type: 'refresh' }));
+          } catch {
+            // Ignore
+          }
+        } else if (modeRef.current === 'http') {
+          void sendHttpAnnounce();
+        }
       }
-      void initOrUpdateP2pLobby(hints);
-    });
+    }, 6500);
+
     return () => {
       active = false;
+      clearInterval(autoScanTimer);
     };
   }, [initOrUpdateP2pLobby, sendHttpAnnounce, sendWsAnnounce]);
 
@@ -377,24 +420,43 @@ export function useLanDiscovery({
       lastHintKeyRef.current = '';
     };
 
+    const wakeDiscovery = () => {
+      if (modeRef.current === 'ws' && wsRef.current?.readyState === WebSocket.OPEN) {
+        sendWsAnnounce();
+      } else if (modeRef.current === 'http') {
+        void sendHttpAnnounce();
+      } else {
+        retryCountRef.current = 0;
+        connectWs();
+      }
+      if (lobbyRef.current) {
+        lobbyRef.current.refresh();
+      } else {
+        // Recreate lobby immediately if it was destroyed by iOS pagehide/bfcache
+        void gatherNetworkHintsWithFallback(3000).then((hints) => {
+          if (unmountedRef.current) return;
+          if (hints.length > 0) stunHintsRef.current = hints;
+          void initOrUpdateP2pLobby(hints);
+        });
+      }
+    };
+
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        if (modeRef.current === 'ws' && wsRef.current?.readyState === WebSocket.OPEN) {
-          sendWsAnnounce();
-        } else if (modeRef.current === 'http') {
-          void sendHttpAnnounce();
-        } else {
-          retryCountRef.current = 0;
-          connectWs();
-        }
-        lobbyRef.current?.refresh();
+        wakeDiscovery();
+      }
+    };
+
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        wakeDiscovery();
       }
     };
 
     const handleOnline = () => {
       retryCountRef.current = 0;
       connectWs();
-      void gatherNetworkHintsWithFallback(2200).then((hints) => {
+      void gatherNetworkHintsWithFallback(3000).then((hints) => {
         if (unmountedRef.current) return;
         stunHintsRef.current = hints;
         void initOrUpdateP2pLobby(hints);
@@ -402,6 +464,7 @@ export function useLanDiscovery({
     };
 
     window.addEventListener('pagehide', handleLeave);
+    window.addEventListener('pageshow', handlePageShow);
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('online', handleOnline);
 
@@ -409,6 +472,7 @@ export function useLanDiscovery({
       unmountedRef.current = true;
       handleLeave();
       window.removeEventListener('pagehide', handleLeave);
+      window.removeEventListener('pageshow', handlePageShow);
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('online', handleOnline);
       stopPolling();

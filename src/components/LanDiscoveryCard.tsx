@@ -187,8 +187,8 @@ export function LanDiscoveryCard({
                     <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
                       {peer.deviceName}
                     </div>
-                    <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                      Phòng {peer.roomId}
+                    <div className="text-xs text-slate-500 dark:text-slate-400 font-mono truncate">
+                      {peer.roomId.startsWith('2cdrop-') ? peer.roomId : `Phòng ${peer.roomId}`}
                       {!peer.isAvailable && !isCurrentPartner ? ' · Đang bận' : ''}
                     </div>
                   </div>

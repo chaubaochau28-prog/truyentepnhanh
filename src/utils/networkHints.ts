@@ -168,9 +168,10 @@ async function fetchPublicIpToken(url: string, timeoutMs: number): Promise<strin
  * so dual-stack devices (PC on IPv4, phone on IPv6) on the same Wi-Fi always share a key,
  * even when STUN UDP or adblockers interfere with one method.
  */
-export async function gatherNetworkHintsWithFallback(timeoutMs = 2400): Promise<string[]> {
-  const [stunRes, v4Res, v6Res, bdcRes] = await Promise.allSettled([
-    gatherNetworkHints(Math.min(timeoutMs, 1700)),
+export async function gatherNetworkHintsWithFallback(timeoutMs = 3200): Promise<string[]> {
+  const [stunRes, v4StrictRes, v4Res, v6Res, bdcRes] = await Promise.allSettled([
+    gatherNetworkHints(Math.min(timeoutMs, 2000)),
+    fetchPublicIpToken('https://api4.ipify.org?format=json', timeoutMs),
     fetchPublicIpToken('https://api.ipify.org?format=json', timeoutMs),
     fetchPublicIpToken('https://api6.ipify.org?format=json', timeoutMs),
     fetchPublicIpToken('https://api.bigdatacloud.net/data/client-ip', timeoutMs),
@@ -188,6 +189,7 @@ export async function gatherNetworkHintsWithFallback(timeoutMs = 2400): Promise<
   if (stunRes.status === 'fulfilled') {
     for (const t of stunRes.value) add(t);
   }
+  if (v4StrictRes.status === 'fulfilled') add(v4StrictRes.value);
   if (v4Res.status === 'fulfilled') add(v4Res.value);
   if (v6Res.status === 'fulfilled') add(v6Res.value);
   if (bdcRes.status === 'fulfilled') add(bdcRes.value);

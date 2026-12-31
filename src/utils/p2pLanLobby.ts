@@ -10,8 +10,8 @@ const ICE_SERVERS: RTCIceServer[] = [
 
 const LOBBY_PREFIX = 'TFNB-LAN-';
 const SLOT_COUNT = 4; // Redundant 4-slot DAG mesh eliminates dead-hub outages and simultaneous-open races
-const HEARTBEAT_MS = 8000;
-const STALE_PEER_MS = 35000;
+const HEARTBEAT_MS = 5000;
+const STALE_PEER_MS = 25000;
 
 interface LobbyProfile {
   selfId: string;
@@ -148,9 +148,14 @@ class SingleNetworkLobby {
 
     let peer: Peer;
     try {
-      peer = desiredId
-        ? new Peer(desiredId, { debug: 0, config: { iceServers: ICE_SERVERS } })
-        : new Peer({ debug: 0, config: { iceServers: ICE_SERVERS } });
+      const peerOptions = {
+        debug: 0 as const,
+        config: {
+          iceServers: ICE_SERVERS,
+          iceCandidatePoolSize: 4,
+        },
+      };
+      peer = desiredId ? new Peer(desiredId, peerOptions) : new Peer(peerOptions);
     } catch {
       this.onState(this.baseLobbyId, false);
       return;
@@ -164,8 +169,13 @@ class SingleNetworkLobby {
       this.isReady = true;
       this.onState(this.baseLobbyId, true);
 
-      // Connect immediately to all other anchor slots
+      // Connect immediately to all other anchor slots, then do one fast follow-up probe
       this.probeOtherSlots();
+      setTimeout(() => {
+        if (this.destroyed || this.peer !== peer || !peer.open) return;
+        this.broadcastAnnounce();
+        this.probeOtherSlots();
+      }, 1800);
 
       this.heartbeatTimer = setInterval(() => {
         if (this.destroyed || this.peer !== peer) return;
@@ -265,7 +275,7 @@ class SingleNetworkLobby {
             // Ignore
           }
         }
-      }, 6000);
+      }, 5000);
 
       conn.on('open', () => {
         clearTimeout(timeout);
