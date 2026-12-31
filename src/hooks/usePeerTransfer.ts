@@ -531,6 +531,7 @@ export function usePeerTransfer({
           trustToken,
           autoAccept: true,
           lastConnected: Date.now(),
+          source: 'qr',
         });
 
         clearPairingSession();
@@ -566,6 +567,7 @@ export function usePeerTransfer({
           trustToken: msg.trustToken,
           autoAccept: true,
           lastConnected: Date.now(),
+          source: 'qr',
         });
 
         cleanPairParamsFromUrl();
@@ -636,7 +638,22 @@ export function usePeerTransfer({
         slot.remoteId = remoteId;
 
         const trusted = pairedDevicesRef.current.find((d) => d.peerId === remoteId);
-        if (trusted) {
+        if (msg.trustToken) {
+          // Newly approved Wi-Fi/LAN or manual pairing -> persist token on initiator side too
+          const isNewPairing = !trusted || trusted.trustToken !== msg.trustToken;
+          persistPairedList({
+            peerId: remoteId,
+            name: remoteName || trusted?.name || 'Thiết bị đã ghép đôi',
+            deviceType: remoteType,
+            trustToken: msg.trustToken,
+            autoAccept: true,
+            lastConnected: Date.now(),
+            source: msg.source || trusted?.source || 'lan',
+          });
+          if (isNewPairing) {
+            onNotifyRef.current(`Đã kết nối & ghi nhớ thiết bị ${remoteName}`, 'success');
+          }
+        } else if (trusted) {
           persistPairedList({
             ...trusted,
             name: remoteName || trusted.name,
@@ -1395,18 +1412,40 @@ export function usePeerTransfer({
     setPendingAuthPrompt(null);
     if (!slot || !slot.conn.open) return;
 
+    // Issue a persistent trustToken so Wi-Fi/LAN & manual connections are remembered
+    // and auto-reconnect silently on future visits just like QR-paired devices.
+    const trustToken = generateTrustToken();
+    const remoteId = pendingAuthPrompt.deviceId || slot.remoteId;
+    const remoteName = pendingAuthPrompt.deviceName || 'Thiết bị đã ghép đôi';
+    const remoteType: 'desktop' | 'mobile' =
+      pendingAuthPrompt.deviceType === 'mobile' ? 'mobile' : 'desktop';
+
+    slot.remoteId = remoteId;
+
+    persistPairedList({
+      peerId: remoteId,
+      name: remoteName,
+      deviceType: remoteType,
+      trustToken,
+      autoAccept: true,
+      lastConnected: Date.now(),
+      source: 'lan',
+    });
+
     sendControl(slot.conn, {
       type: 'AUTH_OK',
       deviceId: identityRef.current.deviceId,
       deviceName: identityRef.current.deviceName,
       deviceType: identityRef.current.deviceType,
+      trustToken,
+      source: 'lan',
     });
-    markSlotAuthenticated(slot, pendingAuthPrompt.deviceName, pendingAuthPrompt.deviceType);
-    activePeerIdRef.current = slot.remoteId;
-    setActivePeerId(slot.remoteId);
+    markSlotAuthenticated(slot, remoteName, remoteType);
+    activePeerIdRef.current = remoteId;
+    setActivePeerId(remoteId);
     syncOnlineState();
-    onNotifyRef.current(`Đã chấp nhận kết nối từ ${pendingAuthPrompt.deviceName}`, 'success');
-  }, [markSlotAuthenticated, pendingAuthPrompt, sendControl, syncOnlineState]);
+    onNotifyRef.current(`Đã chấp nhận & ghi nhớ thiết bị ${remoteName}`, 'success');
+  }, [markSlotAuthenticated, pendingAuthPrompt, persistPairedList, sendControl, syncOnlineState]);
 
   const rejectPendingAuth = useCallback(() => {
     if (!pendingAuthPrompt) return;

@@ -207,6 +207,12 @@ export default function App() {
     setIncomingRequest(null);
   }, [connectToRoom, incomingRequest]);
 
+  useEffect(() => {
+    if ((isConnected || pendingAuthPrompt) && incomingRequest) {
+      setIncomingRequest(null);
+    }
+  }, [incomingRequest, isConnected, pendingAuthPrompt]);
+
   // Automatically clear in-memory guest history and revoke blob URLs when exiting the page
   useEffect(() => {
     const handleExit = () => {
@@ -455,8 +461,8 @@ export default function App() {
           </div>
         )}
 
-        {/* Incoming Pair Request Banner */}
-        {incomingRequest && !isConnected && (
+        {/* Incoming Pair Request Banner (hidden when direct AUTH_HELLO approval banner is active) */}
+        {incomingRequest && !isConnected && !pendingAuthPrompt && (
           <div className="mb-6 rounded-2xl border border-[#0F62FE]/40 dark:border-[#4589FF]/50 bg-[#0F62FE]/5 dark:bg-[#4589FF]/10 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="text-sm text-slate-900 dark:text-slate-100">
               <strong className="font-semibold">{incomingRequest.fromName}</strong> trong cùng mạng Wi-Fi muốn kết nối với bạn (Phòng{' '}

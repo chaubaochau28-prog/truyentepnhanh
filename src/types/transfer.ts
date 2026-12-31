@@ -80,6 +80,7 @@ export interface PairedDevice {
   trustToken: string;
   autoAccept: boolean;
   lastConnected: number;
+  source?: 'qr' | 'lan';
 }
 
 export interface PairingPinSession {
@@ -127,6 +128,8 @@ export type ControlMessage =
       deviceId: string;
       deviceName: string;
       deviceType?: 'desktop' | 'mobile';
+      trustToken?: string;
+      source?: 'qr' | 'lan';
     }
   | {
       type: 'AUTH_FAIL';

@@ -129,6 +129,7 @@ export function loadPairedDevices(): PairedDevice[] {
         trustToken: d.trustToken,
         autoAccept: d.autoAccept !== false,
         lastConnected: typeof d.lastConnected === 'number' ? d.lastConnected : Date.now(),
+        ...(d.source === 'qr' || d.source === 'lan' ? { source: d.source } : {}),
       }));
   } catch {
     return [];
@@ -147,13 +148,16 @@ export function upsertPairedDevice(
   current: PairedDevice[],
   entry: PairedDevice
 ): PairedDevice[] {
+  const existing = current.find((d) => d.peerId === entry.peerId);
   const next = current.filter((d) => d.peerId !== entry.peerId);
+  const resolvedSource = entry.source ?? existing?.source;
   next.unshift({
     ...entry,
     name: entry.name.trim().slice(0, 40) || 'Thiết bị đã ghép đôi',
     deviceType: entry.deviceType === 'mobile' ? 'mobile' : 'desktop',
     autoAccept: entry.autoAccept !== false,
     lastConnected: entry.lastConnected || Date.now(),
+    ...(resolvedSource ? { source: resolvedSource } : {}),
   });
   savePairedDevices(next);
   return next;

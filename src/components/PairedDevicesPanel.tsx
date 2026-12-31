@@ -345,11 +345,11 @@ export function PairedDevicesPanel({
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                         {isOnline
                           ? isSelected
-                            ? 'Online · Đang chọn gửi'
-                            : 'Online'
+                            ? `Online · Đang chọn gửi${device.source === 'lan' ? ' · Wi-Fi/LAN' : device.source === 'qr' ? ' · QR' : ''}`
+                            : `Online${device.source === 'lan' ? ' · Wi-Fi/LAN' : device.source === 'qr' ? ' · QR' : ''}`
                           : isConnecting
                             ? 'Đang tự kết nối lại...'
-                            : `Offline · ${formatDateTime(device.lastConnected)}`}
+                            : `Offline · ${formatDateTime(device.lastConnected)}${device.source === 'lan' ? ' · Wi-Fi/LAN' : device.source === 'qr' ? ' · QR' : ''}`}
                       </div>
                     </div>
                   </div>
