@@ -147,7 +147,17 @@ export function LanDiscoveryCard({
             </strong>
           </span>
           <span className="text-slate-400 dark:text-slate-500">
-            {transport === 'p2p' ? 'P2P' : transport === 'ws' ? 'WS' : transport === 'http' ? 'HTTP' : ''}
+            {transport === 'ws+p2p'
+              ? 'WS + P2P'
+              : transport === 'http+p2p'
+                ? 'HTTP + P2P'
+                : transport === 'p2p'
+                  ? 'P2P'
+                  : transport === 'ws'
+                    ? 'WS'
+                    : transport === 'http'
+                      ? 'HTTP'
+                      : ''}
           </span>
         </div>
       )}

@@ -8,7 +8,7 @@ import {
 import { P2pLanLobby } from '../utils/p2pLanLobby';
 
 export type DiscoveryStatus = 'connecting' | 'ready' | 'unavailable';
-export type DiscoveryTransport = 'ws' | 'http' | 'p2p' | 'none';
+export type DiscoveryTransport = 'ws+p2p' | 'http+p2p' | 'ws' | 'http' | 'p2p' | 'none';
 
 interface UseLanDiscoveryOptions {
   roomId: string;
@@ -52,6 +52,7 @@ export function useLanDiscovery({
   const p2pPeersRef = useRef<LanPeer[]>([]);
   const stunHintsRef = useRef<string[]>([]);
   const lastHintKeyRef = useRef<string>('');
+  const lobbyGenRef = useRef<number>(0);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const modeRef = useRef<'ws' | 'http' | 'none'>('none');
@@ -312,26 +313,34 @@ export function useLanDiscovery({
         lobbyRef.current.refresh();
         return;
       }
+
+      const myGen = (lobbyGenRef.current += 1);
       lastHintKeyRef.current = key;
 
       const hashes = await Promise.all(tokens.map((t) => hashNetworkToken(t)));
-      if (unmountedRef.current) return;
+      if (unmountedRef.current || lobbyGenRef.current !== myGen) return;
       setNetworkCodes(hashes.slice(0, 2).map((h) => h.slice(0, 4).toUpperCase()));
 
       lobbyRef.current?.destroy();
       setP2pStatus('connecting');
       lobbyRef.current = new P2pLanLobby(hashes, getLobbyProfile, {
         onPeersChange: (peers) => {
-          if (!unmountedRef.current) setP2pPeers(peers);
+          if (!unmountedRef.current && lobbyGenRef.current === myGen) {
+            setP2pPeers(peers);
+          }
         },
         onPairRequest: (req) => {
-          if (!unmountedRef.current) onRequestRef.current?.(req);
+          if (!unmountedRef.current && lobbyGenRef.current === myGen) {
+            onRequestRef.current?.(req);
+          }
         },
         onReady: () => {
-          if (!unmountedRef.current) setP2pStatus('ready');
+          if (!unmountedRef.current && lobbyGenRef.current === myGen) {
+            setP2pStatus('ready');
+          }
         },
         onUnavailable: () => {
-          if (!unmountedRef.current) {
+          if (!unmountedRef.current && lobbyGenRef.current === myGen) {
             setP2pStatus('unavailable');
             setP2pPeers([]);
           }
@@ -415,6 +424,7 @@ export function useLanDiscovery({
         });
         navigator.sendBeacon('/api/discovery/leave', blob);
       }
+      lobbyGenRef.current += 1;
       lobbyRef.current?.destroy();
       lobbyRef.current = null;
       lastHintKeyRef.current = '';
@@ -572,11 +582,15 @@ export function useLanDiscovery({
         : 'unavailable';
 
   const transport: DiscoveryTransport =
-    serverTransport !== 'none'
-      ? serverTransport
-      : p2pStatus === 'ready'
-        ? 'p2p'
-        : 'none';
+    serverTransport === 'ws' && p2pStatus === 'ready'
+      ? 'ws+p2p'
+      : serverTransport === 'http' && p2pStatus === 'ready'
+        ? 'http+p2p'
+        : serverTransport !== 'none'
+          ? serverTransport
+          : p2pStatus === 'ready'
+            ? 'p2p'
+            : 'none';
 
   return {
     status,

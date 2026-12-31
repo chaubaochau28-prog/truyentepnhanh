@@ -1,17 +1,20 @@
 import Peer, { type DataConnection } from 'peerjs';
 import type { DeviceType, IncomingPairRequest, LanPeer } from '../types/transfer';
 
+// Match the exact proven STUN configuration used by usePeerTransfer.ts
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun3.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
 const LOBBY_PREFIX = 'TFNB-LAN-';
-const SLOT_COUNT = 4; // Redundant 4-slot DAG mesh eliminates dead-hub outages and simultaneous-open races
+const SLOT_COUNT = 6; // Generous headroom for rapid reloads / iOS zombie sockets
 const HEARTBEAT_MS = 5000;
-const STALE_PEER_MS = 25000;
+const CONNECT_TIMEOUT_MS = 10000; // Matches usePeerTransfer.ts so iOS Safari ICE never times out early
+const STALE_PEER_MS = 28000;
 
 interface LobbyProfile {
   selfId: string;
@@ -28,6 +31,7 @@ interface ConnectedLink {
   peerInfo?: LanPeer;
   relayedPeers: LanPeer[];
   repliedWithAnnounce: boolean;
+  openedAt: number;
   lastSeen: number;
 }
 
@@ -74,10 +78,38 @@ function slotIdFor(baseLobbyId: string, index: number): string {
   return `${baseLobbyId}-${index}`;
 }
 
+function parseWireMessage(raw: unknown): WireMessage | null {
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return parsed && typeof parsed === 'object' ? (parsed as WireMessage) : null;
+    } catch {
+      return null;
+    }
+  }
+  if (raw && typeof raw === 'object') {
+    return raw as WireMessage;
+  }
+  return null;
+}
+
+function sendJsonRaw(conn: DataConnection, payload: WireMessage): boolean {
+  if (!conn.open) return false;
+  try {
+    // Use plain JSON strings over raw DataChannel (exact proven pattern from usePeerTransfer.ts)
+    conn.send(JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Fault-tolerant 4-slot PeerJS mesh for a single hashed Wi-Fi network.
- * Each device claims the first available anchor slot (-0..-3) or a random Peer ID if full,
- * then connects to every other active slot so a single device refreshing/sleeping never breaks discovery.
+ * Fault-tolerant 6-slot PeerJS mesh for a single hashed Wi-Fi network.
+ * Uses the exact proven connection style from usePeerTransfer.ts:
+ * - serialization: 'raw' with plain JSON string messages (zero iOS Safari serializer quirks)
+ * - 5 STUN servers + iceCandidatePoolSize: 4 + 10s connect timeout
+ * - bidirectional slot probing with deterministic glare tie-breaking so either OS can connect
  */
 class SingleNetworkLobby {
   private readonly baseLobbyId: string;
@@ -87,12 +119,15 @@ class SingleNetworkLobby {
   private readonly onState: (lobbyId: string, ready: boolean) => void;
 
   private peer: Peer | null = null;
+  private myPeerId = '';
   private mySlotIndex: number | null = null;
   private links = new Map<string, ConnectedLink>(); // keyed by remote PeerJS ID
   private connectingSlots = new Set<string>();
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private followUpTimer: ReturnType<typeof setTimeout> | null = null;
   private destroyed = false;
   private isReady = false;
+  private probeRound = 0;
 
   constructor(
     baseLobbyId: string,
@@ -114,6 +149,10 @@ class SingleNetworkLobby {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+    if (this.followUpTimer) {
+      clearTimeout(this.followUpTimer);
+      this.followUpTimer = null;
+    }
   }
 
   private disposePeer(): void {
@@ -129,12 +168,18 @@ class SingleNetworkLobby {
     this.connectingSlots.clear();
     if (this.peer) {
       try {
+        this.peer.disconnect();
+      } catch {
+        // Ignore
+      }
+      try {
         this.peer.destroy();
       } catch {
         // Ignore
       }
       this.peer = null;
     }
+    this.myPeerId = '';
     this.mySlotIndex = null;
     this.isReady = false;
   }
@@ -163,25 +208,31 @@ class SingleNetworkLobby {
 
     this.peer = peer;
 
-    peer.on('open', () => {
+    peer.on('open', (assignedId) => {
       if (this.destroyed || this.peer !== peer) return;
+      this.myPeerId = assignedId || desiredId || '';
       this.mySlotIndex = useRandomId ? null : slotIndex;
       this.isReady = true;
+      this.probeRound = 0;
       this.onState(this.baseLobbyId, true);
 
-      // Connect immediately to all other anchor slots, then do one fast follow-up probe
-      this.probeOtherSlots();
-      setTimeout(() => {
+      // Probe immediately, then do one fast follow-up probe
+      this.probeOtherSlots(false);
+      this.followUpTimer = setTimeout(() => {
         if (this.destroyed || this.peer !== peer || !peer.open) return;
         this.broadcastAnnounce();
-        this.probeOtherSlots();
+        this.probeOtherSlots(true);
       }, 1800);
 
       this.heartbeatTimer = setInterval(() => {
         if (this.destroyed || this.peer !== peer) return;
+        this.probeRound += 1;
         this.cleanupStaleLinks();
         this.broadcastAnnounce();
-        this.probeOtherSlots();
+        // Periodically probe all slots (including higher indices) so even if slot -0 stayed passive
+        // and an inbound iOS->PC dial failed, the PC->iOS direction automatically establishes the link.
+        const includeAllSlots = this.probeRound % 2 === 1 || this.countDiscoveredPeers() === 0;
+        this.probeOtherSlots(includeAllSlots);
       }, HEARTBEAT_MS);
     });
 
@@ -199,15 +250,15 @@ class SingleNetworkLobby {
 
     peer.on('error', (err) => {
       if (this.destroyed || this.peer !== peer) return;
+      const errType = (err as { type?: string }).type;
 
-      if (err.type === 'unavailable-id' && !useRandomId) {
-        // Slot occupied (or temporarily held after refresh) -> immediately try next slot
+      if (errType === 'unavailable-id' && !useRandomId) {
+        // Slot occupied (or temporarily held by zombie socket after reload) -> try next slot immediately
         this.claimNextSlot(slotIndex + 1);
         return;
       }
 
-      if (err.type === 'peer-unavailable') {
-        // Clear both connectingSlots and links so the next heartbeat re-probes cleanly
+      if (errType === 'peer-unavailable') {
         const msg = String(err.message || '');
         this.connectingSlots.forEach((slotPeerId) => {
           if (msg.includes(slotPeerId)) {
@@ -221,7 +272,7 @@ class SingleNetworkLobby {
         return;
       }
 
-      if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
+      if (errType === 'network' || errType === 'server-error' || errType === 'socket-error') {
         if (!this.isReady) {
           this.onState(this.baseLobbyId, false);
         }
@@ -230,32 +281,47 @@ class SingleNetworkLobby {
 
     peer.on('disconnected', () => {
       if (this.destroyed || this.peer !== peer) return;
-      try {
-        peer.reconnect();
-      } catch {
-        // Ignore
+      if (!peer.destroyed) {
+        try {
+          peer.reconnect();
+        } catch {
+          // Ignore
+        }
       }
     });
   }
 
-  private probeOtherSlots(): void {
+  private countDiscoveredPeers(): number {
+    let count = 0;
+    this.links.forEach((link) => {
+      if (link.conn.open && link.peerInfo) count += 1;
+    });
+    return count;
+  }
+
+  private probeOtherSlots(includeHigherSlots: boolean): void {
     const peer = this.peer;
     if (!peer || !peer.open || this.destroyed) return;
 
-    // Deterministic DAG: each slot ONLY initiates to lower-index slots (random peers initiate to all slots).
-    // This makes simultaneous-open duplicate connection deadlocks mathematically impossible.
-    const maxTarget = this.mySlotIndex === null ? SLOT_COUNT : this.mySlotIndex;
+    const myIndex = this.mySlotIndex;
 
-    for (let i = 0; i < maxTarget; i += 1) {
+    for (let i = 0; i < SLOT_COUNT; i += 1) {
+      if (myIndex !== null && i === myIndex) continue;
+      if (!includeHigherSlots && myIndex !== null && i > myIndex) continue;
+
       const targetId = slotIdFor(this.baseLobbyId, i);
-      if (this.links.has(targetId) || this.connectingSlots.has(targetId)) continue;
+      if (targetId === this.myPeerId) continue;
+
+      const existing = this.links.get(targetId);
+      if ((existing && existing.conn.open) || this.connectingSlots.has(targetId)) continue;
 
       this.connectingSlots.add(targetId);
       let conn: DataConnection;
       try {
+        // Exact proven PeerJS connection options matching usePeerTransfer.ts
         conn = peer.connect(targetId, {
           reliable: true,
-          serialization: 'json',
+          serialization: 'raw',
         });
       } catch {
         this.connectingSlots.delete(targetId);
@@ -275,7 +341,7 @@ class SingleNetworkLobby {
             // Ignore
           }
         }
-      }, 5000);
+      }, CONNECT_TIMEOUT_MS);
 
       conn.on('open', () => {
         clearTimeout(timeout);
@@ -296,9 +362,36 @@ class SingleNetworkLobby {
 
   private attachConnection(conn: DataConnection, direction: 'in' | 'out', slotPeerId?: string): void {
     const remotePeerId = slotPeerId || conn.peer;
+    if (!remotePeerId || remotePeerId === this.myPeerId) {
+      try {
+        conn.close();
+      } catch {
+        // Ignore
+      }
+      return;
+    }
 
+    const now = Date.now();
     const existing = this.links.get(remotePeerId);
     if (existing && existing.conn !== conn) {
+      // Deterministic simultaneous-open glare tie-breaking (same strategy as usePeerTransfer.ts)
+      const isGlareRace = existing.conn.open && Math.abs(now - existing.openedAt) < 4000;
+      if (isGlareRace) {
+        const preferOutbound = this.myPeerId > remotePeerId;
+        const keepExisting = (existing.direction === 'out') === preferOutbound;
+        if (keepExisting) {
+          try {
+            conn.close();
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+      }
+      if (existing.conn.open && !conn.open) {
+        // Keep the already-open link until the replacement actually opens
+        return;
+      }
       try {
         existing.conn.close();
       } catch {
@@ -312,12 +405,14 @@ class SingleNetworkLobby {
       slotPeerId,
       relayedPeers: [],
       repliedWithAnnounce: false,
-      lastSeen: Date.now(),
+      openedAt: now,
+      lastSeen: now,
     };
     this.links.set(remotePeerId, link);
 
     const onOpen = () => {
       if (this.destroyed || this.links.get(remotePeerId) !== link) return;
+      link.openedAt = Date.now();
       link.lastSeen = Date.now();
       this.sendAnnounceTo(link);
       this.sendRelayListTo(link);
@@ -330,9 +425,10 @@ class SingleNetworkLobby {
     }
 
     conn.on('data', (raw) => {
-      if (this.destroyed || !raw || typeof raw !== 'object') return;
+      if (this.destroyed) return;
+      const msg = parseWireMessage(raw);
+      if (!msg || typeof msg.type !== 'string') return;
       link.lastSeen = Date.now();
-      const msg = raw as WireMessage;
 
       if (msg.type === 'announce') {
         const roomId = sanitizeRoomId(msg.roomId);
@@ -348,13 +444,11 @@ class SingleNetworkLobby {
           deviceType: sanitizeType(msg.deviceType),
           isAvailable: msg.isAvailable !== false,
         };
-        // Double-handshake guarantee: immediately reply with our own announce on first sight
         if (!link.repliedWithAnnounce && link.conn.open) {
           link.repliedWithAnnounce = true;
           this.sendAnnounceTo(link);
         }
         this.emitMergedPeers();
-        // Forward updated peer list to other connected links (gossip relay for full-mesh visibility)
         this.broadcastRelayLists();
         return;
       }
@@ -393,14 +487,9 @@ class SingleNetworkLobby {
           this.onPairRequest(payload);
           return;
         }
-        // Relay to target link if we hold it directly
         this.links.forEach((other) => {
           if (other !== link && other.conn.open && other.peerInfo?.id === msg.targetId) {
-            try {
-              other.conn.send({ type: 'pair:request', targetId: msg.targetId, ...payload });
-            } catch {
-              // Ignore
-            }
+            sendJsonRaw(other.conn, { type: 'pair:request', targetId: msg.targetId, ...payload });
           }
         });
       }
@@ -419,21 +508,16 @@ class SingleNetworkLobby {
   }
 
   private sendAnnounceTo(link: ConnectedLink): void {
-    if (!link.conn.open) return;
     const self = this.getProfile();
     if (!self.roomId) return;
-    try {
-      link.conn.send({
-        type: 'announce',
-        id: self.selfId,
-        roomId: self.roomId,
-        deviceName: self.deviceName,
-        deviceType: self.deviceType,
-        isAvailable: self.isAvailable,
-      });
-    } catch {
-      // Ignore
-    }
+    sendJsonRaw(link.conn, {
+      type: 'announce',
+      id: self.selfId,
+      roomId: self.roomId,
+      deviceName: self.deviceName,
+      deviceType: self.deviceType,
+      isAvailable: self.isAvailable,
+    });
   }
 
   private sendRelayListTo(targetLink: ConnectedLink): void {
@@ -451,11 +535,7 @@ class SingleNetworkLobby {
       peers.push(other.peerInfo);
     });
 
-    try {
-      targetLink.conn.send({ type: 'relay:list', peers });
-    } catch {
-      // Ignore
-    }
+    sendJsonRaw(targetLink.conn, { type: 'relay:list', peers });
   }
 
   private broadcastAnnounce(): void {
@@ -474,7 +554,7 @@ class SingleNetworkLobby {
     const now = Date.now();
     let changed = false;
     this.links.forEach((link, key) => {
-      if (!link.conn.open && now - link.lastSeen > 8000) {
+      if (!link.conn.open && now - link.lastSeen > CONNECT_TIMEOUT_MS + 1000) {
         this.links.delete(key);
         changed = true;
       } else if (now - link.lastSeen > STALE_PEER_MS) {
@@ -531,7 +611,7 @@ class SingleNetworkLobby {
 
   sendPairRequest(targetId: string): boolean {
     const self = this.getProfile();
-    const payload = {
+    const payload: WireMessage = {
       type: 'pair:request',
       targetId,
       fromId: self.selfId,
@@ -546,12 +626,7 @@ class SingleNetworkLobby {
       const matchesDirect = link.peerInfo?.id === targetId;
       const matchesRelayed = link.relayedPeers.some((p) => p.id === targetId);
       if (matchesDirect || matchesRelayed) {
-        try {
-          link.conn.send(payload);
-          sent = true;
-        } catch {
-          // Ignore
-        }
+        if (sendJsonRaw(link.conn, payload)) sent = true;
       }
     });
     return sent;
@@ -561,7 +636,7 @@ class SingleNetworkLobby {
     if (this.destroyed) return;
     if (this.peer && this.peer.open) {
       this.broadcastAnnounce();
-      this.probeOtherSlots();
+      this.probeOtherSlots(true);
       this.broadcastRelayLists();
     } else if (this.peer && this.peer.disconnected) {
       try {
@@ -581,9 +656,9 @@ class SingleNetworkLobby {
 }
 
 /**
- * Serverless PeerJS 4-slot mesh Wi-Fi/LAN discovery manager.
- * Works on static hosts (ais-pre, GitHub Pages, Firebase Hosting, PWA) without requiring server.ts.
- * Raw IP addresses are SHA-256 hashed client-side before forming lobby slot IDs.
+ * Serverless PeerJS 6-slot bidirectional mesh Wi-Fi/LAN discovery manager.
+ * Works across both static hosts (ais-pre, PWAs, GitHub Pages) and dev hosts (ais-dev)
+ * so devices on the same Wi-Fi always discover each other regardless of host URL.
  */
 export class P2pLanLobby {
   private readonly getProfile: () => LobbyProfile;

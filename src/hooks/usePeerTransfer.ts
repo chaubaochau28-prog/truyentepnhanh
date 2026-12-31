@@ -302,7 +302,12 @@ export function usePeerTransfer({
   useEffect(() => {
     if (typeof BroadcastChannel === 'undefined') return;
     const tabId = createTransferId();
-    let channel: BroadcastChannel | null = new BroadcastChannel(TAB_LOCK_CHANNEL_NAME);
+    let channel: BroadcastChannel | null = null;
+    try {
+      channel = new BroadcastChannel(TAB_LOCK_CHANNEL_NAME);
+    } catch {
+      return;
+    }
     let closed = false;
 
     const attachHandlers = (ch: BroadcastChannel) => {
@@ -356,12 +361,12 @@ export function usePeerTransfer({
       closed = false;
       otherTabAliveRef.current = false;
       setDuplicateTabWarning(false);
-      channel = new BroadcastChannel(TAB_LOCK_CHANNEL_NAME);
-      attachHandlers(channel);
       try {
+        channel = new BroadcastChannel(TAB_LOCK_CHANNEL_NAME);
+        attachHandlers(channel);
         channel.postMessage({ type: 'TAB_PING', tabId });
       } catch {
-        // Ignore
+        channel = null;
       }
     };
 
@@ -1422,13 +1427,20 @@ export function usePeerTransfer({
     transportPeerIdRef.current = desiredPeerId;
     setDialPeerId(desiredPeerId);
 
-    const peer = new Peer(desiredPeerId, {
-      config: {
-        iceServers: ICE_SERVERS,
-        iceCandidatePoolSize: 4,
-      },
-      debug: 0,
-    });
+    let peer: Peer;
+    try {
+      peer = new Peer(desiredPeerId, {
+        config: {
+          iceServers: ICE_SERVERS,
+          iceCandidatePoolSize: 4,
+        },
+        debug: 0,
+      });
+    } catch {
+      setErrorMessage('Không thể khởi tạo kết nối WebRTC trên trình duyệt này.');
+      setConnectionState('error');
+      return;
+    }
     peerRef.current = peer;
 
     peer.on('open', (assignedId) => {
