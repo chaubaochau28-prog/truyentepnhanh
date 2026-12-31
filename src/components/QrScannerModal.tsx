@@ -8,7 +8,7 @@ interface QrScannerModalProps {
   open: boolean;
   onClose: () => void;
   onScanRoom: (roomId: string) => void;
-  onScanPair?: (pairId: string, pin: string) => void;
+  onScanPair?: (pairId: string, pin: string, transportId?: string) => void;
 }
 
 interface BarcodeDetectorLike {
@@ -92,7 +92,7 @@ export function QrScannerModal({ open, onClose, onScanRoom, onScanPair }: QrScan
           streamRef.current = null;
         }
         closeTimerRef.current = setTimeout(() => {
-          onScanPair(pairPayload.pairId, pairPayload.pin);
+          onScanPair(pairPayload.pairId, pairPayload.pin, pairPayload.transportId);
           onClose();
         }, 140);
         return;

@@ -4,6 +4,7 @@ import type { DeviceType, IncomingPairRequest, LanPeer } from '../types/transfer
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
@@ -54,7 +55,7 @@ interface WireMessage {
 function sanitizeRoomId(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim();
-  if (/^2cdrop-[A-Za-z0-9_-]{6,24}$/.test(trimmed)) return trimmed;
+  if (/^2cdrop-[A-Za-z0-9_-]{6,36}$/.test(trimmed)) return trimmed;
   const cleaned = trimmed.toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (cleaned.length < 4 || cleaned.length > 12) return '';
   return cleaned;

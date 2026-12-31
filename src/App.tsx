@@ -126,6 +126,7 @@ export default function App() {
 
   const {
     identity,
+    dialPeerId,
     updateDeviceName,
     roomId,
     shareUrl,
@@ -174,7 +175,7 @@ export default function App() {
   });
 
   const isConnected = connectionState === 'connected';
-  const lanRoomId = identity.deviceId;
+  const lanRoomId = dialPeerId || identity.deviceId;
 
   const {
     status: discoveryStatus,
@@ -807,8 +808,8 @@ export default function App() {
       <QrScannerModal
         open={scannerOpen}
         onClose={() => setScannerOpen(false)}
-        onScanPair={(pairId, pin) => {
-          pairWithQrPayload(pairId, pin);
+        onScanPair={(pairId, pin, transportId) => {
+          pairWithQrPayload(pairId, pin, transportId);
         }}
         onScanRoom={(scannedRoomId) => {
           notify(`Đã quét mã phòng ${scannedRoomId}, đang kết nối...`, 'info');

@@ -169,14 +169,18 @@ export function removePairedDevice(current: PairedDevice[], peerId: string): Pai
   return next;
 }
 
-export function buildPairUrl(deviceId: string, pin: string): string {
+export function buildPairUrl(deviceId: string, pin: string, transportId?: string): string {
   if (typeof window === 'undefined') return '';
-  return `${window.location.origin}/?pair=${encodeURIComponent(deviceId)}&pin=${encodeURIComponent(pin)}`;
+  const base = `${window.location.origin}/?pair=${encodeURIComponent(deviceId)}&pin=${encodeURIComponent(pin)}`;
+  if (transportId && transportId !== deviceId) {
+    return `${base}&tid=${encodeURIComponent(transportId)}`;
+  }
+  return base;
 }
 
 export function extractPairPayloadFromScan(
   raw: string
-): { pairId: string; pin: string } | null {
+): { pairId: string; pin: string; transportId?: string } | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
@@ -184,8 +188,9 @@ export function extractPairPayloadFromScan(
     const parsed = new URL(trimmed);
     const pairId = parsed.searchParams.get('pair')?.trim();
     const pin = parsed.searchParams.get('pin')?.trim();
+    const transportId = parsed.searchParams.get('tid')?.trim() || undefined;
     if (pairId && pin && /^\d{6}$/.test(pin)) {
-      return { pairId, pin };
+      return { pairId, pin, ...(transportId ? { transportId } : {}) };
     }
   } catch {
     // Check regex fallback for relative/query payloads
@@ -193,16 +198,20 @@ export function extractPairPayloadFromScan(
 
   const pairMatch = trimmed.match(/[?&]pair=([^&#\s]+)/i);
   const pinMatch = trimmed.match(/[?&]pin=(\d{6})/i);
+  const tidMatch = trimmed.match(/[?&]tid=([^&#\s]+)/i);
   if (pairMatch?.[1] && pinMatch?.[1]) {
     try {
+      const transportId = tidMatch?.[1] ? decodeURIComponent(tidMatch[1]) : undefined;
       return {
         pairId: decodeURIComponent(pairMatch[1]),
         pin: pinMatch[1],
+        ...(transportId ? { transportId } : {}),
       };
     } catch {
       return {
         pairId: pairMatch[1],
         pin: pinMatch[1],
+        ...(tidMatch?.[1] ? { transportId: tidMatch[1] } : {}),
       };
     }
   }
@@ -213,9 +222,10 @@ export function extractPairPayloadFromScan(
 export function cleanPairParamsFromUrl(): void {
   if (typeof window === 'undefined') return;
   const url = new URL(window.location.href);
-  if (!url.searchParams.has('pair') && !url.searchParams.has('pin')) return;
+  if (!url.searchParams.has('pair') && !url.searchParams.has('pin') && !url.searchParams.has('tid')) return;
   url.searchParams.delete('pair');
   url.searchParams.delete('pin');
+  url.searchParams.delete('tid');
   const nextSearch = url.searchParams.toString();
   const cleanUrl = `${url.pathname}${nextSearch ? `?${nextSearch}` : ''}${url.hash}`;
   window.history.replaceState({}, '', cleanUrl);
