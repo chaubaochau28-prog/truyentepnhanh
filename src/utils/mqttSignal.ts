@@ -1,18 +1,33 @@
 // Lightweight zero-dependency MQTT 3.1.1 over WebSocket signaling client
-// with multi-broker failover and AES-GCM-256 helpers for encrypted paired-device rendezvous.
+// with parallel multi-broker redundancy, PINGRESP watchdog (critical for iOS Safari wake),
+// per-handler deduplication, and AES-GCM-256 helpers for encrypted paired-device signaling.
 // NOTE: Only ephemeral discovery/signaling metadata (never files, text, or raw IPs) passes here.
 
-const DEFAULT_BROKERS = [
-  'wss://broker.emqx.io:8084/mqtt',
+export const DEFAULT_BROKERS = [
+  'wss://test.mosquitto.org:8081/mqtt',
   'wss://broker.hivemq.com:8884/mqtt',
+  'wss://broker.emqx.io:8084/mqtt',
 ] as const;
 
-const CONNECT_TIMEOUT_MS = 5000;
+const CONNECT_TIMEOUT_MS = 6000;
 const KEEPALIVE_SECONDS = 25;
+const PING_INTERVAL_MS = 18000;
+const PING_TIMEOUT_MS = 10000;
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000] as const;
+const DEDUP_TTL_MS = 30000;
+const DEDUP_MAX_ENTRIES = 256;
 
-type MessageHandler = (topic: string, payload: string, retained: boolean) => void;
-type StatusHandler = (connected: boolean) => void;
+export type MessageHandler = (topic: string, payload: string, retained: boolean) => void;
+export type StatusHandler = (connected: boolean) => void;
+
+export interface MqttSignalTransport {
+  isConnected(): boolean;
+  onStatusChange(cb: StatusHandler): () => void;
+  subscribe(topic: string, handler: MessageHandler): () => void;
+  publish(topic: string, payload: string, retain?: boolean): boolean;
+  ensureConnected(): void;
+  destroy(): void;
+}
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -81,7 +96,7 @@ function makeClientId(): string {
   return `2cd_${Date.now().toString(36).slice(-5)}_${rand}`;
 }
 
-export class MqttSignalClient {
+export class MqttSignalClient implements MqttSignalTransport {
   private readonly brokers: readonly string[];
   private ws: WebSocket | null = null;
   private brokerIndex = 0;
@@ -92,6 +107,8 @@ export class MqttSignalClient {
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private pingTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private awaitingPingResp = false;
   private listeners = new Map<string, Set<MessageHandler>>();
   private statusListeners = new Set<StatusHandler>();
   private rxBuffer: Uint8Array = new Uint8Array(0);
@@ -115,6 +132,11 @@ export class MqttSignalClient {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    if (this.pingTimeoutTimer) {
+      clearTimeout(this.pingTimeoutTimer);
+      this.pingTimeoutTimer = null;
+    }
+    this.awaitingPingResp = false;
   }
 
   private emitStatus(connected: boolean): void {
@@ -135,7 +157,7 @@ export class MqttSignalClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (switchBroker) {
+    if (switchBroker && this.brokers.length > 1) {
       this.brokerIndex = (this.brokerIndex + 1) % this.brokers.length;
     }
     const delay =
@@ -145,6 +167,35 @@ export class MqttSignalClient {
       this.reconnectTimer = null;
       this.openSocket();
     }, delay);
+  }
+
+  private forceCloseDeadSocket(): void {
+    const ws = this.ws;
+    if (!ws) return;
+    try {
+      ws.close();
+    } catch {
+      // Ignore
+    }
+  }
+
+  private sendPing(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.awaitingPingResp) return;
+    this.awaitingPingResp = true;
+    const sent = this.sendRaw(buildPingReqPacket());
+    if (!sent) {
+      this.awaitingPingResp = false;
+      this.forceCloseDeadSocket();
+      return;
+    }
+    if (this.pingTimeoutTimer) clearTimeout(this.pingTimeoutTimer);
+    this.pingTimeoutTimer = setTimeout(() => {
+      if (this.awaitingPingResp) {
+        this.awaitingPingResp = false;
+        this.forceCloseDeadSocket();
+      }
+    }, PING_TIMEOUT_MS);
   }
 
   private openSocket(): void {
@@ -221,7 +272,6 @@ export class MqttSignalClient {
   }
 
   private handleChunk(chunk: Uint8Array): void {
-    // Append chunk to buffer in case MQTT packets span or coalesce across WS frames
     if (this.rxBuffer.byteLength === 0) {
       this.rxBuffer = chunk;
     } else {
@@ -248,7 +298,6 @@ export class MqttSignalClient {
         }
         multiplier *= 128;
         if (multiplier > 128 * 128 * 128) {
-          // Malformed frame — reset stream
           this.rxBuffer = new Uint8Array(0);
           return;
         }
@@ -277,25 +326,31 @@ export class MqttSignalClient {
           this.connectTimer = null;
         }
         this.reconnectAttempt = 0;
-        this.emitStatus(true);
 
-        // Resubscribe all active topics
+        // Resubscribe all active topics BEFORE emitting connected so listeners
+        // that publish immediately after CONNACK never race ahead of SUBSCRIBE.
         this.listeners.forEach((_handlers, topic) => {
           this.sendRaw(buildSubscribePacket(this.nextPacketId(), topic));
         });
 
+        this.emitStatus(true);
+
         if (this.pingTimer) clearInterval(this.pingTimer);
         this.pingTimer = setInterval(() => {
-          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            this.sendRaw(buildPingReqPacket());
-          }
-        }, Math.max(10000, (KEEPALIVE_SECONDS - 5) * 1000));
+          this.sendPing();
+        }, PING_INTERVAL_MS);
       } else {
-        try {
-          this.ws?.close();
-        } catch {
-          // Ignore
-        }
+        this.forceCloseDeadSocket();
+      }
+      return;
+    }
+
+    // PINGRESP
+    if (packetType === 0xd0) {
+      this.awaitingPingResp = false;
+      if (this.pingTimeoutTimer) {
+        clearTimeout(this.pingTimeoutTimer);
+        this.pingTimeoutTimer = null;
       }
       return;
     }
@@ -346,7 +401,7 @@ export class MqttSignalClient {
   onStatusChange(cb: StatusHandler): () => void {
     this.statusListeners.add(cb);
     try {
-      cb(this.connected);
+      cb(this.isConnected());
     } catch {
       // Ignore
     }
@@ -388,7 +443,12 @@ export class MqttSignalClient {
 
   ensureConnected(): void {
     if (this.destroyed) return;
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+    if (this.isConnected()) {
+      // Probe socket liveness right away after iOS lock/wake or tab switch
+      this.sendPing();
+      return;
+    }
+    if (this.ws && this.ws.readyState === WebSocket.CONNECTING) {
       return;
     }
     this.reconnectAttempt = 0;
@@ -427,12 +487,123 @@ export class MqttSignalClient {
   }
 }
 
-let sharedClient: MqttSignalClient | null = null;
+// Parallel multi-broker MQTT mesh: publishes to every connected broker simultaneously and
+// deduplicates incoming packets per handler so one flaky public broker can never break pairing.
+export class MultiMqttSignalClient implements MqttSignalTransport {
+  private readonly clients: MqttSignalClient[];
+  private readonly statusListeners = new Set<StatusHandler>();
+  private readonly statusUnsubs: Array<() => void> = [];
+  private readonly dedupMaps = new WeakMap<MessageHandler, Map<string, number>>();
+  private readonly retainedOutbox = new Map<string, string>();
+  private lastAnyConnected = false;
 
-export function getSharedMqttSignal(): MqttSignalClient | null {
+  constructor(brokers: readonly string[] = DEFAULT_BROKERS) {
+    this.clients = brokers.map((url) => new MqttSignalClient([url]));
+    this.clients.forEach((client) => {
+      const unsub = client.onStatusChange((connected) => {
+        if (connected) {
+          // Ensure every newly connected broker receives all latest retained presence packets
+          this.retainedOutbox.forEach((payload, topic) => {
+            client.publish(topic, payload, true);
+          });
+        }
+        const anyConnected = this.isConnected();
+        if (anyConnected !== this.lastAnyConnected) {
+          this.lastAnyConnected = anyConnected;
+          this.statusListeners.forEach((cb) => {
+            try {
+              cb(anyConnected);
+            } catch {
+              // Ignore listener errors
+            }
+          });
+        }
+      });
+      this.statusUnsubs.push(unsub);
+    });
+  }
+
+  private isDuplicate(handler: MessageHandler, topic: string, payload: string): boolean {
+    const now = Date.now();
+    let map = this.dedupMaps.get(handler);
+    if (!map) {
+      map = new Map();
+      this.dedupMaps.set(handler, map);
+    }
+    if (map.size > DEDUP_MAX_ENTRIES) {
+      map.forEach((ts, key) => {
+        if (now - ts > DEDUP_TTL_MS) map!.delete(key);
+      });
+    }
+    const key = `${topic}\0${payload}`;
+    const prev = map.get(key);
+    if (prev !== undefined && now - prev < DEDUP_TTL_MS) {
+      return true;
+    }
+    map.set(key, now);
+    return false;
+  }
+
+  isConnected(): boolean {
+    return this.clients.some((c) => c.isConnected());
+  }
+
+  onStatusChange(cb: StatusHandler): () => void {
+    this.statusListeners.add(cb);
+    try {
+      cb(this.isConnected());
+    } catch {
+      // Ignore
+    }
+    return () => {
+      this.statusListeners.delete(cb);
+    };
+  }
+
+  subscribe(topic: string, handler: MessageHandler): () => void {
+    const wrapped: MessageHandler = (msgTopic, payload, retained) => {
+      if (this.isDuplicate(handler, msgTopic, payload)) return;
+      handler(msgTopic, payload, retained);
+    };
+    const unsubs = this.clients.map((c) => c.subscribe(topic, wrapped));
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }
+
+  publish(topic: string, payload: string, retain = false): boolean {
+    if (retain) {
+      this.retainedOutbox.set(topic, payload);
+    }
+    let anySent = false;
+    for (const c of this.clients) {
+      if (c.publish(topic, payload, retain)) {
+        anySent = true;
+      }
+    }
+    return anySent;
+  }
+
+  ensureConnected(): void {
+    this.clients.forEach((c) => c.ensureConnected());
+  }
+
+  destroy(): void {
+    this.statusUnsubs.forEach((fn) => fn());
+    this.statusUnsubs.length = 0;
+    this.clients.forEach((c) => c.destroy());
+    this.statusListeners.clear();
+    this.retainedOutbox.clear();
+    this.lastAnyConnected = false;
+  }
+}
+
+let sharedClient: MultiMqttSignalClient | null = null;
+
+export function getSharedMqttSignal(): MultiMqttSignalClient | null {
   if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return null;
   if (!sharedClient) {
-    sharedClient = new MqttSignalClient();
+    sharedClient = new MultiMqttSignalClient();
   }
   return sharedClient;
 }

@@ -38,6 +38,11 @@ import {
   getPairChannelCrypto,
   getSharedMqttSignal,
 } from '../utils/mqttSignal';
+import {
+  DirectDataConnection,
+  createSessionNonce,
+  waitForIceGathering,
+} from '../utils/directWebRtc';
 
 const CHUNK_SIZE = 128 * 1024; // 128 KB per WebRTC chunk
 const HIGH_WATER_MARK = 1024 * 1024; // 1 MB buffer ceiling
@@ -61,14 +66,20 @@ const AUTH_RETRY_DELAYS_MS = [700, 2200] as const;
 const GLARE_WINDOW_MS = 12000;
 const MAX_PROBE_CANDIDATES = 4;
 const MQTT_PRESENCE_MAX_AGE_MS = 10 * 60 * 1000;
-const MQTT_RENDEZVOUS_POLL_MS = 18000;
+const MQTT_RENDEZVOUS_POLL_MS = 12000;
+const DIRECT_OFFER_FALLBACK_DELAY_MS = 1800;
+const DIRECT_NEGOTIATION_TIMEOUT_MS = 14000;
 
 interface PairSignalPacket {
-  type: 'online' | 'who' | 'bye';
+  type: 'online' | 'bye' | 'ping' | 'offer' | 'answer' | 'ice';
+  sessionId: string;
   deviceId: string;
-  transportId: string;
-  deviceName: string;
-  deviceType: 'desktop' | 'mobile';
+  transportId?: string;
+  deviceName?: string;
+  deviceType?: 'desktop' | 'mobile';
+  offerId?: string;
+  sdp?: RTCSessionDescriptionInit;
+  candidate?: RTCIceCandidateInit;
   ts: number;
 }
 
@@ -618,6 +629,28 @@ export function usePeerTransfer({
     (type: 'online' | 'who' | 'bye', targetDevice?: PairedDevice, retain?: boolean) => void
   >(() => {});
   const sendSyncByeRef = useRef<() => void>(() => {});
+  const triggerDirectReconnectRef = useRef<(peerId: string) => void>(() => {});
+  const setupSlotRef = useRef<
+    (
+      conn: DataConnection,
+      remoteId: string,
+      options: {
+        initiatedByMe: boolean;
+        purpose: 'auth' | 'pair';
+        pairPin?: string;
+        onProbeFinished?: (slot: PeerSlot) => void;
+      }
+    ) => PeerSlot
+  >(null as unknown as (
+    conn: DataConnection,
+    remoteId: string,
+    options: {
+      initiatedByMe: boolean;
+      purpose: 'auth' | 'pair';
+      pairPin?: string;
+      onProbeFinished?: (slot: PeerSlot) => void;
+    }
+  ) => PeerSlot);
 
   const markSlotAuthenticated = useCallback(
     (slot: PeerSlot, deviceName: string, deviceType: 'desktop' | 'mobile') => {
@@ -630,8 +663,9 @@ export function usePeerTransfer({
       slot.deviceName = deviceName || slot.deviceName;
       slot.deviceType = deviceType;
 
+      const isDirectSlot = Boolean((slot.conn as unknown as { isDirect?: boolean }).isDirect);
       const remoteTransportId = slot.conn.peer?.trim();
-      if (remoteTransportId && remoteTransportId.startsWith('2cdrop-')) {
+      if (!isDirectSlot && remoteTransportId && remoteTransportId.startsWith('2cdrop-')) {
         liveTransportIdsRef.current.set(slot.remoteId, remoteTransportId);
       }
 
@@ -647,15 +681,20 @@ export function usePeerTransfer({
       // never accidentally close both sides.
       const existing = peerSlotsRef.current.get(slot.remoteId);
       if (existing && existing !== slot) {
-        const sameTransport = existing.conn.peer === slot.conn.peer;
+        const existingIsDirect = Boolean(
+          (existing.conn as unknown as { isDirect?: boolean }).isDirect
+        );
+        const sameKind = existingIsDirect === isDirectSlot;
         const isGlareRace =
-          sameTransport &&
           existing.authenticated &&
           existing.conn.open &&
           Math.abs(slot.openedAt - existing.openedAt) < GLARE_WINDOW_MS;
         if (isGlareRace) {
           let keepExisting = false;
-          if (existing.initiatedByMe === slot.initiatedByMe) {
+          if (!sameKind) {
+            // Prefer the direct encrypted WebRTC channel over PeerJS fallback when both arrive
+            keepExisting = existingIsDirect;
+          } else if (existing.initiatedByMe === slot.initiatedByMe) {
             keepExisting = true;
           } else {
             const preferOutbound = identityRef.current.deviceId > slot.remoteId;
@@ -1424,6 +1463,10 @@ export function usePeerTransfer({
     },
     [handleIncomingData, sendControl, stopSlotTimers, syncOnlineState, updateFileActivity]
   );
+
+  useEffect(() => {
+    setupSlotRef.current = setupSlot;
+  }, [setupSlot]);
 
   // Exponential backoff auto-reconnect (2s, 5s, 10s, 20s, max 30s)
   const scheduleReconnect = useCallback(
@@ -2229,9 +2272,9 @@ export function usePeerTransfer({
     .sort()
     .join('|');
 
-  // Encrypted MQTT-over-WSS paired-device live-ID rendezvous.
-  // Solves Windows <-> iOS Open #2+ blindness caused by PeerJS zombie IDs by exchanging
-  // each device's exact live transportId inside an AES-GCM-256 channel keyed by trustToken.
+  // Direct AES-GCM-256 encrypted WebRTC signaling & per-device retained presence over our
+  // 3-broker MQTT mesh. Eliminates 0.peerjs.com zombie IDs, retained-message overwrites, and
+  // single-broker blackholes for Windows <-> iOS Open #2+ auto-reconnect.
   useEffect(() => {
     const client = getSharedMqttSignal();
     const activePaired = pairedDevicesRef.current.filter(
@@ -2240,146 +2283,540 @@ export function usePeerTransfer({
     if (!client || activePaired.length === 0) {
       publishPairPresenceRef.current = () => {};
       sendSyncByeRef.current = () => {};
+      triggerDirectReconnectRef.current = () => {};
       return;
     }
 
     let cancelled = false;
+    const localSessionId = createSessionNonce();
     const unsubs: Array<() => void> = [];
-    const channelMap = new Map<
-      string,
-      { device: PairedDevice; topic: string; aesKey: CryptoKey }
-    >();
-    const cachedByePackets = new Map<string, { topic: string; encoded: string }>();
 
-    const prepareByePacket = async (
-      peerId: string,
-      topic: string,
-      aesKey: CryptoKey,
-      transportId: string
-    ) => {
-      if (!transportId) return;
+    interface PairChannelEntry {
+      device: PairedDevice;
+      myPresenceTopic: string;
+      partnerPresenceTopic: string;
+      mySignalTopic: string;
+      partnerSignalTopic: string;
+      aesKey: CryptoKey;
+      lastPartnerSessionId: string | null;
+      cachedBye: string | null;
+    }
+
+    interface DirectNegotiation {
+      pc: RTCPeerConnection;
+      offerId: string;
+      role: 'offerer' | 'answerer';
+      pendingIce: RTCIceCandidateInit[];
+      timeoutTimer: ReturnType<typeof setTimeout>;
+      attached: boolean;
+      adapter?: DirectDataConnection;
+    }
+
+    const channelMap = new Map<string, PairChannelEntry>();
+    const negotiations = new Map<string, DirectNegotiation>();
+    const fallbackOfferTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+    const clearFallbackOfferTimer = (peerId: string) => {
+      const t = fallbackOfferTimers.get(peerId);
+      if (t) {
+        clearTimeout(t);
+        fallbackOfferTimers.delete(peerId);
+      }
+    };
+
+    const cleanupNegotiation = (peerId: string, onlyOfferId?: string) => {
+      const neg = negotiations.get(peerId);
+      if (!neg) return;
+      if (onlyOfferId && neg.offerId !== onlyOfferId) return;
+      clearTimeout(neg.timeoutTimer);
+      negotiations.delete(peerId);
+      if (!neg.attached) {
+        if (neg.adapter) {
+          neg.adapter.close();
+        } else {
+          try {
+            neg.pc.close();
+          } catch {
+            // Ignore
+          }
+        }
+      }
+    };
+
+    const sendEncrypted = (topic: string, aesKey: CryptoKey, packet: PairSignalPacket, retain = false) => {
+      void encryptSignalPayload(aesKey, packet).then((encoded) => {
+        if (!encoded || cancelled || !client.isConnected()) return;
+        client.publish(topic, encoded, retain);
+      });
+    };
+
+    const prepareByePacket = async (entry: PairChannelEntry) => {
       const packet: PairSignalPacket = {
         type: 'bye',
+        sessionId: localSessionId,
         deviceId: identityRef.current.deviceId,
-        transportId,
-        deviceName: identityRef.current.deviceName,
-        deviceType: identityRef.current.deviceType,
+        transportId: transportPeerIdRef.current,
         ts: Date.now(),
       };
-      const encoded = await encryptSignalPayload(aesKey, packet);
+      const encoded = await encryptSignalPayload(entry.aesKey, packet);
       if (encoded && !cancelled) {
-        cachedByePackets.set(peerId, { topic, encoded });
+        entry.cachedBye = encoded;
       }
+    };
+
+    const hasHealthySlot = (peerId: string): boolean => {
+      const slot = peerSlotsRef.current.get(peerId);
+      return Boolean(slot && slot.authenticated && slot.conn.open && !slot.awaitingPong);
     };
 
     const publishPresence = (
       type: 'online' | 'who' | 'bye',
       targetDevice?: PairedDevice,
-      retain = false
+      retain = true
     ) => {
       if (!client.isConnected()) return;
-      const transportId = transportPeerIdRef.current;
-      if (type !== 'bye' && (!peerRef.current?.open || !transportId.startsWith('2cdrop-'))) {
-        return;
-      }
-
       const targets = targetDevice
-        ? [channelMap.get(targetDevice.peerId)].filter(
-            (x): x is { device: PairedDevice; topic: string; aesKey: CryptoKey } => Boolean(x)
-          )
+        ? [channelMap.get(targetDevice.peerId)].filter((x): x is PairChannelEntry => Boolean(x))
         : Array.from(channelMap.values());
 
       for (const entry of targets) {
-        const packet: PairSignalPacket = {
-          type,
-          deviceId: identityRef.current.deviceId,
-          transportId,
-          deviceName: identityRef.current.deviceName,
-          deviceType: identityRef.current.deviceType,
-          ts: Date.now(),
-        };
         if (type === 'online') {
-          void prepareByePacket(entry.device.peerId, entry.topic, entry.aesKey, transportId);
+          const onlinePacket: PairSignalPacket = {
+            type: 'online',
+            sessionId: localSessionId,
+            deviceId: identityRef.current.deviceId,
+            transportId: transportPeerIdRef.current.startsWith('2cdrop-')
+              ? transportPeerIdRef.current
+              : undefined,
+            deviceName: identityRef.current.deviceName,
+            deviceType: identityRef.current.deviceType,
+            ts: Date.now(),
+          };
+          sendEncrypted(entry.myPresenceTopic, entry.aesKey, onlinePacket, retain);
+          void prepareByePacket(entry);
+        } else if (type === 'who') {
+          if (
+            !hasHealthySlot(entry.device.peerId) &&
+            !manualDisconnectRef.current.has(entry.device.peerId)
+          ) {
+            const pingPacket: PairSignalPacket = {
+              type: 'ping',
+              sessionId: localSessionId,
+              deviceId: identityRef.current.deviceId,
+              transportId: transportPeerIdRef.current.startsWith('2cdrop-')
+                ? transportPeerIdRef.current
+                : undefined,
+              deviceName: identityRef.current.deviceName,
+              deviceType: identityRef.current.deviceType,
+              ts: Date.now(),
+            };
+            sendEncrypted(entry.partnerSignalTopic, entry.aesKey, pingPacket, false);
+          }
+        } else if (type === 'bye') {
+          if (entry.cachedBye) {
+            client.publish(entry.myPresenceTopic, entry.cachedBye, true);
+          }
         }
-        void encryptSignalPayload(entry.aesKey, packet).then((encoded) => {
-          if (!encoded || cancelled || !client.isConnected()) return;
-          client.publish(entry.topic, encoded, retain);
-        });
       }
     };
 
     const sendSyncBye = () => {
       if (!client.isConnected()) return;
-      cachedByePackets.forEach(({ topic, encoded }) => {
-        client.publish(topic, encoded, true);
+      channelMap.forEach((entry) => {
+        if (entry.cachedBye) {
+          client.publish(entry.myPresenceTopic, entry.cachedBye, true);
+        }
       });
+    };
+
+    const attachDataChannel = (
+      pc: RTCPeerConnection,
+      dc: RTCDataChannel,
+      entry: PairChannelEntry,
+      neg: DirectNegotiation,
+      initiatedByMe: boolean
+    ) => {
+      const peerId = entry.device.peerId;
+      const adapter = new DirectDataConnection(pc, dc, peerId);
+      neg.adapter = adapter;
+
+      const handleOpen = () => {
+        if (neg.attached || cancelled) return;
+        neg.attached = true;
+        clearTimeout(neg.timeoutTimer);
+        clearFallbackOfferTimer(peerId);
+        if (negotiations.get(peerId) === neg) {
+          negotiations.delete(peerId);
+        }
+        setupSlotRef.current(adapter as unknown as DataConnection, peerId, {
+          initiatedByMe,
+          purpose: 'auth',
+        });
+      };
+
+      adapter.on('open', handleOpen);
+      adapter.on('close', () => {
+        if (!neg.attached) {
+          cleanupNegotiation(peerId, neg.offerId);
+          if (!hasHealthySlot(peerId)) {
+            connectingSetRef.current.delete(peerId);
+            syncOnlineState();
+          }
+        }
+      });
+
+      if (adapter.open) {
+        handleOpen();
+      }
+    };
+
+    const startDirectOffer = async (entry: PairChannelEntry, force = false) => {
+      const peerId = entry.device.peerId;
+      if (cancelled || !client.isConnected()) return;
+      if (manualDisconnectRef.current.has(peerId)) return;
+      if (!force && hasHealthySlot(peerId)) return;
+      if (!force && negotiations.has(peerId)) return;
+      if (typeof RTCPeerConnection === 'undefined') return;
+
+      clearFallbackOfferTimer(peerId);
+      cleanupNegotiation(peerId);
+
+      const offerId = createSessionNonce();
+      let pc: RTCPeerConnection;
+      try {
+        pc = new RTCPeerConnection({
+          iceServers: ICE_SERVERS,
+          iceCandidatePoolSize: 1,
+        });
+      } catch {
+        return;
+      }
+
+      const timeoutTimer = setTimeout(() => {
+        cleanupNegotiation(peerId, offerId);
+        if (!hasHealthySlot(peerId)) {
+          connectingSetRef.current.delete(peerId);
+          syncOnlineState();
+        }
+      }, DIRECT_NEGOTIATION_TIMEOUT_MS);
+
+      const neg: DirectNegotiation = {
+        pc,
+        offerId,
+        role: 'offerer',
+        pendingIce: [],
+        timeoutTimer,
+        attached: false,
+      };
+      negotiations.set(peerId, neg);
+      connectingSetRef.current.add(peerId);
+      syncOnlineState();
+
+      const dc = pc.createDataChannel('2cdrop', { ordered: true });
+      try {
+        dc.binaryType = 'arraybuffer';
+      } catch {
+        // Ignore
+      }
+      attachDataChannel(pc, dc, entry, neg, true);
+
+      pc.onicecandidate = (event) => {
+        if (!event.candidate || cancelled) return;
+        const icePacket: PairSignalPacket = {
+          type: 'ice',
+          sessionId: localSessionId,
+          deviceId: identityRef.current.deviceId,
+          offerId,
+          candidate: event.candidate.toJSON(),
+          ts: Date.now(),
+        };
+        sendEncrypted(entry.partnerSignalTopic, entry.aesKey, icePacket, false);
+      };
+
+      try {
+        const offer = await pc.createOffer();
+        if (cancelled || pc.signalingState === 'closed') return;
+        await pc.setLocalDescription(offer);
+        // Bundle initial host + srflx ICE candidates into the SDP for ultra-fast iOS open
+        await waitForIceGathering(pc, 1000);
+        if (cancelled || negotiations.get(peerId) !== neg || !pc.localDescription) return;
+        const offerPacket: PairSignalPacket = {
+          type: 'offer',
+          sessionId: localSessionId,
+          deviceId: identityRef.current.deviceId,
+          transportId: transportPeerIdRef.current.startsWith('2cdrop-')
+            ? transportPeerIdRef.current
+            : undefined,
+          deviceName: identityRef.current.deviceName,
+          deviceType: identityRef.current.deviceType,
+          offerId,
+          sdp: pc.localDescription.toJSON(),
+          ts: Date.now(),
+        };
+        sendEncrypted(entry.partnerSignalTopic, entry.aesKey, offerPacket, false);
+      } catch {
+        cleanupNegotiation(peerId, offerId);
+      }
+    };
+
+    const scheduleDirectAttempt = (entry: PairChannelEntry, force = false) => {
+      const peerId = entry.device.peerId;
+      if (cancelled || manualDisconnectRef.current.has(peerId)) return;
+      if (!force && hasHealthySlot(peerId)) return;
+
+      const preferOfferer = identityRef.current.deviceId > peerId;
+      if (preferOfferer) {
+        void startDirectOffer(entry, force);
+        return;
+      }
+
+      // Lower-ID device wakes the preferred offerer immediately, then falls back to offering
+      // itself if no offer arrives within DIRECT_OFFER_FALLBACK_DELAY_MS.
+      publishPresence('who', entry.device, false);
+      clearFallbackOfferTimer(peerId);
+      const timer = setTimeout(() => {
+        fallbackOfferTimers.delete(peerId);
+        if (!cancelled && !hasHealthySlot(peerId) && !negotiations.has(peerId)) {
+          void startDirectOffer(entry, false);
+        }
+      }, DIRECT_OFFER_FALLBACK_DELAY_MS);
+      fallbackOfferTimers.set(peerId, timer);
+    };
+
+    const handleIncomingOffer = async (entry: PairChannelEntry, msg: PairSignalPacket) => {
+      const peerId = entry.device.peerId;
+      if (!msg.sdp || !msg.offerId || typeof RTCPeerConnection === 'undefined') return;
+      if (manualDisconnectRef.current.has(peerId)) return;
+
+      const existingNeg = negotiations.get(peerId);
+      const partnerReloaded =
+        Boolean(entry.lastPartnerSessionId) && entry.lastPartnerSessionId !== msg.sessionId;
+      entry.lastPartnerSessionId = msg.sessionId;
+
+      if (hasHealthySlot(peerId) && !partnerReloaded) {
+        return;
+      }
+
+      // Simultaneous offer glare: higher deviceId's offer ALWAYS wins deterministically
+      if (existingNeg && existingNeg.role === 'offerer' && !existingNeg.attached) {
+        if (identityRef.current.deviceId > peerId) {
+          return;
+        }
+        cleanupNegotiation(peerId);
+      } else if (existingNeg && existingNeg.offerId === msg.offerId) {
+        return;
+      } else if (existingNeg) {
+        cleanupNegotiation(peerId);
+      }
+
+      clearFallbackOfferTimer(peerId);
+
+      let pc: RTCPeerConnection;
+      try {
+        pc = new RTCPeerConnection({
+          iceServers: ICE_SERVERS,
+          iceCandidatePoolSize: 1,
+        });
+      } catch {
+        return;
+      }
+
+      const timeoutTimer = setTimeout(() => {
+        cleanupNegotiation(peerId, msg.offerId);
+      }, DIRECT_NEGOTIATION_TIMEOUT_MS);
+
+      const neg: DirectNegotiation = {
+        pc,
+        offerId: msg.offerId,
+        role: 'answerer',
+        pendingIce: [],
+        timeoutTimer,
+        attached: false,
+      };
+      negotiations.set(peerId, neg);
+      connectingSetRef.current.add(peerId);
+      syncOnlineState();
+
+      pc.ondatachannel = (event) => {
+        attachDataChannel(pc, event.channel, entry, neg, false);
+      };
+
+      pc.onicecandidate = (event) => {
+        if (!event.candidate || cancelled) return;
+        const icePacket: PairSignalPacket = {
+          type: 'ice',
+          sessionId: localSessionId,
+          deviceId: identityRef.current.deviceId,
+          offerId: msg.offerId,
+          candidate: event.candidate.toJSON(),
+          ts: Date.now(),
+        };
+        sendEncrypted(entry.partnerSignalTopic, entry.aesKey, icePacket, false);
+      };
+
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+        if (cancelled || pc.signalingState === 'closed') return;
+
+        for (const cand of neg.pendingIce) {
+          try {
+            await pc.addIceCandidate(new RTCIceCandidate(cand));
+          } catch {
+            // Ignore late/invalid candidate
+          }
+        }
+        neg.pendingIce = [];
+
+        const answer = await pc.createAnswer();
+        if (cancelled || negotiations.get(peerId) !== neg) return;
+        await pc.setLocalDescription(answer);
+        await waitForIceGathering(pc, 1000);
+        if (cancelled || negotiations.get(peerId) !== neg || !pc.localDescription) return;
+
+        const answerPacket: PairSignalPacket = {
+          type: 'answer',
+          sessionId: localSessionId,
+          deviceId: identityRef.current.deviceId,
+          transportId: transportPeerIdRef.current.startsWith('2cdrop-')
+            ? transportPeerIdRef.current
+            : undefined,
+          deviceName: identityRef.current.deviceName,
+          deviceType: identityRef.current.deviceType,
+          offerId: msg.offerId,
+          sdp: pc.localDescription.toJSON(),
+          ts: Date.now(),
+        };
+        sendEncrypted(entry.partnerSignalTopic, entry.aesKey, answerPacket, false);
+      } catch {
+        cleanupNegotiation(peerId, msg.offerId);
+      }
+    };
+
+    const handlePartnerMessage = (entry: PairChannelEntry, msg: PairSignalPacket) => {
+      if (cancelled || msg.deviceId !== entry.device.peerId) return;
+      const ageMs = Date.now() - (Number(msg.ts) || 0);
+      if (ageMs > MQTT_PRESENCE_MAX_AGE_MS || ageMs < -5 * 60 * 1000) {
+        return;
+      }
+
+      if (msg.transportId && msg.transportId.startsWith('2cdrop-')) {
+        liveTransportIdsRef.current.set(entry.device.peerId, msg.transportId);
+      }
+
+      if (msg.type === 'bye') {
+        if (msg.transportId && liveTransportIdsRef.current.get(entry.device.peerId) === msg.transportId) {
+          liveTransportIdsRef.current.delete(entry.device.peerId);
+        }
+        return;
+      }
+
+      if (msg.type === 'online' || msg.type === 'ping') {
+        const partnerReloaded =
+          Boolean(entry.lastPartnerSessionId) && entry.lastPartnerSessionId !== msg.sessionId;
+        entry.lastPartnerSessionId = msg.sessionId;
+
+        if (msg.type === 'ping') {
+          // Always announce ourselves back on our own retained /p topic
+          publishPresence('online', entry.device, true);
+        }
+
+        if (
+          !manualDisconnectRef.current.has(entry.device.peerId) &&
+          (!hasHealthySlot(entry.device.peerId) || partnerReloaded)
+        ) {
+          scheduleDirectAttempt(entry, partnerReloaded);
+          if (msg.transportId && msg.transportId.startsWith('2cdrop-')) {
+            dialPairedPeerRef.current(entry.device.peerId, {
+              resetBackoff: true,
+              forceRestart: false,
+              extraHintId: msg.transportId,
+            });
+          }
+        }
+        return;
+      }
+
+      if (msg.type === 'offer') {
+        void handleIncomingOffer(entry, msg);
+        return;
+      }
+
+      if (msg.type === 'answer' && msg.sdp && msg.offerId) {
+        const neg = negotiations.get(entry.device.peerId);
+        if (!neg || neg.role !== 'offerer' || neg.offerId !== msg.offerId) return;
+        if (neg.pc.signalingState !== 'have-local-offer') return;
+        void neg.pc
+          .setRemoteDescription(new RTCSessionDescription(msg.sdp))
+          .then(async () => {
+            for (const cand of neg.pendingIce) {
+              try {
+                await neg.pc.addIceCandidate(new RTCIceCandidate(cand));
+              } catch {
+                // Ignore
+              }
+            }
+            neg.pendingIce = [];
+          })
+          .catch(() => {
+            cleanupNegotiation(entry.device.peerId, msg.offerId);
+          });
+        return;
+      }
+
+      if (msg.type === 'ice' && msg.candidate && msg.offerId) {
+        const neg = negotiations.get(entry.device.peerId);
+        if (!neg || neg.offerId !== msg.offerId || neg.pc.signalingState === 'closed') return;
+        if (neg.pc.remoteDescription) {
+          void neg.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {
+            // Ignore
+          });
+        } else {
+          neg.pendingIce.push(msg.candidate);
+        }
+      }
+    };
+
+    const triggerDirectReconnect = (peerId: string) => {
+      const entry = channelMap.get(peerId);
+      if (!entry) return;
+      manualDisconnectRef.current.delete(peerId);
+      client.ensureConnected();
+      publishPresence('online', entry.device, true);
+      void startDirectOffer(entry, true);
     };
 
     publishPairPresenceRef.current = publishPresence;
     sendSyncByeRef.current = sendSyncBye;
+    triggerDirectReconnectRef.current = triggerDirectReconnect;
 
     const setupChannels = async () => {
+      const myId = identityRef.current.deviceId;
       for (const device of activePaired) {
         const cryptoInfo = await getPairChannelCrypto(device.trustToken);
         if (cancelled || !cryptoInfo) continue;
 
-        channelMap.set(device.peerId, {
+        const entry: PairChannelEntry = {
           device,
-          topic: cryptoInfo.topic,
+          myPresenceTopic: `${cryptoInfo.topic}/${myId}/p`,
+          partnerPresenceTopic: `${cryptoInfo.topic}/${device.peerId}/p`,
+          mySignalTopic: `${cryptoInfo.topic}/${myId}/s`,
+          partnerSignalTopic: `${cryptoInfo.topic}/${device.peerId}/s`,
           aesKey: cryptoInfo.aesKey,
-        });
+          lastPartnerSessionId: null,
+          cachedBye: null,
+        };
+        channelMap.set(device.peerId, entry);
+        void prepareByePacket(entry);
 
-        if (transportPeerIdRef.current.startsWith('2cdrop-')) {
-          void prepareByePacket(
-            device.peerId,
-            cryptoInfo.topic,
-            cryptoInfo.aesKey,
-            transportPeerIdRef.current
-          );
-        }
-
-        const unsub = client.subscribe(cryptoInfo.topic, (_topic, encoded) => {
+        const onRaw = (_topic: string, encoded: string) => {
           if (cancelled) return;
-          void decryptSignalPayload<PairSignalPacket>(cryptoInfo.aesKey, encoded).then((msg) => {
-            if (cancelled || !msg) return;
-            if (msg.deviceId === identityRef.current.deviceId) return;
-            if (msg.deviceId !== device.peerId) return;
-            if (typeof msg.transportId !== 'string' || !msg.transportId.startsWith('2cdrop-')) {
-              return;
-            }
-
-            if (msg.type === 'bye') {
-              if (liveTransportIdsRef.current.get(device.peerId) === msg.transportId) {
-                liveTransportIdsRef.current.delete(device.peerId);
-              }
-              return;
-            }
-
-            const ageMs = Date.now() - (Number(msg.ts) || 0);
-            if (ageMs > MQTT_PRESENCE_MAX_AGE_MS || ageMs < -5 * 60 * 1000) {
-              return;
-            }
-
-            liveTransportIdsRef.current.set(device.peerId, msg.transportId);
-
-            if (msg.type === 'who' && peerRef.current?.open) {
-              publishPresence('online', device, false);
-            }
-
-            if (
-              !peerSlotsRef.current.get(device.peerId)?.conn.open &&
-              !manualDisconnectRef.current.has(device.peerId)
-            ) {
-              dialPairedPeerRef.current(device.peerId, {
-                resetBackoff: true,
-                forceRestart: false,
-                extraHintId: msg.transportId,
-              });
-            }
+          void decryptSignalPayload<PairSignalPacket>(entry.aesKey, encoded).then((msg) => {
+            if (msg) handlePartnerMessage(entry, msg);
           });
-        });
+        };
 
-        unsubs.push(unsub);
+        unsubs.push(client.subscribe(entry.partnerPresenceTopic, onRaw));
+        unsubs.push(client.subscribe(entry.mySignalTopic, onRaw));
       }
 
       if (!cancelled && client.isConnected()) {
@@ -2400,13 +2837,16 @@ export function usePeerTransfer({
     const pollTimer = setInterval(() => {
       if (cancelled || document.visibilityState !== 'visible') return;
       const hasOfflinePaired = pairedDevicesRef.current.some(
-        (d) =>
-          !peerSlotsRef.current.get(d.peerId)?.conn.open &&
-          !manualDisconnectRef.current.has(d.peerId)
+        (d) => !hasHealthySlot(d.peerId) && !manualDisconnectRef.current.has(d.peerId)
       );
       if (!hasOfflinePaired) return;
       client.ensureConnected();
-      publishPresence('who', undefined, false);
+      publishPresence('online', undefined, true);
+      channelMap.forEach((entry) => {
+        if (!hasHealthySlot(entry.device.peerId) && !manualDisconnectRef.current.has(entry.device.peerId)) {
+          scheduleDirectAttempt(entry, false);
+        }
+      });
     }, MQTT_RENDEZVOUS_POLL_MS);
 
     return () => {
@@ -2414,10 +2854,24 @@ export function usePeerTransfer({
       clearInterval(pollTimer);
       unsubStatus();
       unsubs.forEach((fn) => fn());
+      fallbackOfferTimers.forEach((t) => clearTimeout(t));
+      fallbackOfferTimers.clear();
+      negotiations.forEach((neg) => {
+        clearTimeout(neg.timeoutTimer);
+        if (!neg.attached) {
+          try {
+            neg.pc.close();
+          } catch {
+            // Ignore
+          }
+        }
+      });
+      negotiations.clear();
       publishPairPresenceRef.current = () => {};
       sendSyncByeRef.current = () => {};
+      triggerDirectReconnectRef.current = () => {};
     };
-  }, [pairedRendezvousKey]);
+  }, [pairedRendezvousKey, syncOnlineState]);
 
   const startAddDevicePairing = useCallback(() => {
     clearPairingSession();
@@ -3064,8 +3518,10 @@ export function usePeerTransfer({
     renamePairedDevice,
     togglePairedAutoAccept,
     removePaired,
-    reconnectPeerNow: (peerId: string) =>
-      dialPairedPeer(peerId, { resetBackoff: true, forceRestart: true }),
+    reconnectPeerNow: (peerId: string) => {
+      triggerDirectReconnectRef.current(peerId);
+      dialPairedPeer(peerId, { resetBackoff: true, forceRestart: true });
+    },
     notifyPairedPeerSighting,
     connectToRoom,
     disconnectCurrent,

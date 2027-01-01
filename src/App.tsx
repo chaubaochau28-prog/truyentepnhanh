@@ -257,6 +257,25 @@ export default function App() {
     setIncomingRequest(null);
   }, [connectToRoom, incomingRequest]);
 
+  const handleCloseScanner = useCallback(() => {
+    setScannerOpen(false);
+  }, []);
+
+  const handleScanPair = useCallback(
+    (pairId: string, pin: string, transportId?: string) => {
+      pairWithQrPayload(pairId, pin, transportId);
+    },
+    [pairWithQrPayload]
+  );
+
+  const handleScanRoom = useCallback(
+    (scannedRoomId: string) => {
+      notify(`Đã quét mã phòng ${scannedRoomId}, đang kết nối...`, 'info');
+      connectToRoom(scannedRoomId);
+    },
+    [connectToRoom, notify]
+  );
+
   useEffect(() => {
     if ((isConnected || pendingAuthPrompt) && incomingRequest) {
       setIncomingRequest(null);
@@ -846,14 +865,9 @@ export default function App() {
 
       <QrScannerModal
         open={scannerOpen}
-        onClose={() => setScannerOpen(false)}
-        onScanPair={(pairId, pin, transportId) => {
-          pairWithQrPayload(pairId, pin, transportId);
-        }}
-        onScanRoom={(scannedRoomId) => {
-          notify(`Đã quét mã phòng ${scannedRoomId}, đang kết nối...`, 'info');
-          connectToRoom(scannedRoomId);
-        }}
+        onClose={handleCloseScanner}
+        onScanPair={handleScanPair}
+        onScanRoom={handleScanRoom}
       />
 
       {/* Toast Notification */}
