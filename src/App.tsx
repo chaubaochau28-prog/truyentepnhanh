@@ -22,7 +22,7 @@ import { useLanDiscovery } from './hooks/useLanDiscovery';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { FIREBASE_PROJECT_ID } from './lib/firebase';
 import { packFilesToZip } from './utils/fileScanner';
-import { formatBytes } from './utils/format';
+import { formatBytes, isIosDevice, isIosDeviceName } from './utils/format';
 import type {
   IncomingPairRequest,
   LanPeer,
@@ -204,8 +204,12 @@ export default function App() {
     onIncomingPairRequest: (req) => {
       const canonicalId = req.deviceId || req.roomId;
       const liveTransportId = req.transportId || req.roomId;
-      const isAlreadyPaired = pairedDevicesRef.current.some((d) => d.peerId === canonicalId);
-      if (isAlreadyPaired) {
+      const pairedEntry = pairedDevicesRef.current.find((d) => d.peerId === canonicalId);
+      const isManualIosPair =
+        isIosDevice() ||
+        pairedEntry?.isIos === true ||
+        isIosDeviceName(pairedEntry?.name || req.fromName);
+      if (pairedEntry && !isManualIosPair) {
         notifyPairedPeerSighting(canonicalId, liveTransportId);
         if (!onlinePeerIdsRef.current.includes(canonicalId)) {
           connectToRoom(liveTransportId, canonicalId);
@@ -784,6 +788,10 @@ export default function App() {
             <PairedDevicesPanel
               identity={identity}
               hasPairedDevices={pairedDevices.length > 0}
+              hasAutoReconnectDevices={
+                !isIosDevice() &&
+                pairedDevices.some((d) => !(d.isIos === true || isIosDeviceName(d.name)))
+              }
               hasOnlinePeer={onlinePeerIds.length > 0}
               pairingSession={pairingSession}
               onUpdateDeviceName={handleUpdateDeviceName}

@@ -15,7 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type { PairedDevice, StagedBatch } from '../types/transfer';
-import { formatDateTime } from '../utils/format';
+import { formatDateTime, isIosDevice, isIosDeviceName } from '../utils/format';
 import { scanDataTransfer, scanFileList } from '../utils/fileScanner';
 
 interface PairedDevicesBarProps {
@@ -245,6 +245,8 @@ export function PairedDevicesBar({
         {sortedDevices.map((device) => {
           const isOnline = onlinePeerIds.includes(device.peerId);
           const isConnecting = !isOnline && connectingPeerIds.includes(device.peerId);
+          const isManualIos =
+            isIosDevice() || device.isIos === true || isIosDeviceName(device.name);
           const isActive = isOnline && defaultPasteTargetId === device.peerId;
           const isMenuOpen = openMenuId === device.peerId;
           const isEditing = editingId === device.peerId;
@@ -310,14 +312,18 @@ export function PairedDevicesBar({
                           ? 'Đang sẵn sàng'
                           : isConnecting
                             ? 'Đang kết nối lại'
-                            : 'Ngoại tuyến'
+                            : isManualIos
+                              ? 'Kết nối thủ công'
+                              : 'Ngoại tuyến'
                       }
                       className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-white dark:border-[#121721] ${
                         isOnline
                           ? 'bg-emerald-500'
                           : isConnecting
                             ? 'bg-[#0F62FE] animate-pulse'
-                            : 'bg-slate-400'
+                            : isManualIos
+                              ? 'bg-amber-400'
+                              : 'bg-slate-400'
                       }`}
                     />
                   </div>
@@ -365,8 +371,12 @@ export function PairedDevicesBar({
                           ? 'Đang sẵn sàng · Mặc định'
                           : 'Đang sẵn sàng'
                         : isConnecting
-                          ? 'Đang tự kết nối lại...'
-                          : `Ngoại tuyến · ${formatDateTime(device.lastConnected)}`}
+                          ? isManualIos
+                            ? 'Đang kết nối...'
+                            : 'Đang tự kết nối lại...'
+                          : isManualIos
+                            ? 'iOS · Kết nối thủ công'
+                            : `Ngoại tuyến · ${formatDateTime(device.lastConnected)}`}
                     </div>
                   </div>
                 </div>
@@ -484,6 +494,27 @@ export function PairedDevicesBar({
                   >
                     <FolderUp className="w-3.5 h-3.5 shrink-0" />
                     Gửi Thư mục
+                  </button>
+                </div>
+              ) : !isOnline && isManualIos ? (
+                <div
+                  className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100/80 dark:border-slate-800/70"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                    Kết nối qua QR / Wi-Fi / LAN hoặc bấm nối
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onReconnectPeer(device.peerId)}
+                    className="min-h-[30px] px-2.5 inline-flex items-center gap-1 rounded-lg bg-[#0F62FE] dark:bg-[#4589FF] hover:bg-[#0353E9] text-white text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {isConnecting ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3 h-3" />
+                    )}
+                    Kết nối lại
                   </button>
                 </div>
               ) : (

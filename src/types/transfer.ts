@@ -71,6 +71,7 @@ export interface DeviceIdentity {
   deviceId: string;
   deviceName: string;
   deviceType: 'desktop' | 'mobile';
+  isIos?: boolean;
 }
 
 export interface PairedDevice {
@@ -82,6 +83,7 @@ export interface PairedDevice {
   lastConnected: number;
   source?: 'qr' | 'lan';
   lastTransportId?: string;
+  isIos?: boolean;
 }
 
 export interface PairingPinSession {
@@ -115,6 +117,7 @@ export type ControlMessage =
       deviceId: string;
       deviceName: string;
       deviceType: 'desktop' | 'mobile';
+      isIos?: boolean;
     }
   | {
       type: 'PAIR_OK';
@@ -122,6 +125,7 @@ export type ControlMessage =
       deviceId: string;
       deviceName: string;
       deviceType: 'desktop' | 'mobile';
+      isIos?: boolean;
     }
   | {
       type: 'PAIR_REJECT';
@@ -133,6 +137,7 @@ export type ControlMessage =
       trustToken: string;
       deviceName: string;
       deviceType?: 'desktop' | 'mobile';
+      isIos?: boolean;
     }
   | {
       type: 'AUTH_OK';
@@ -141,6 +146,7 @@ export type ControlMessage =
       deviceType?: 'desktop' | 'mobile';
       trustToken?: string;
       source?: 'qr' | 'lan';
+      isIos?: boolean;
     }
   | {
       type: 'AUTH_FAIL';

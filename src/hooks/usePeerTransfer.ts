@@ -16,6 +16,8 @@ import type {
 import {
   PEER_PREFIX,
   createTransferId,
+  isIosDevice,
+  isIosDeviceName,
   normalizeRoomId,
   triggerFileDownload,
 } from '../utils/format';
@@ -652,6 +654,15 @@ export function usePeerTransfer({
     }
   ) => PeerSlot);
 
+  // Auto-reconnect is enabled strictly for non-iOS OS pairs. If either the local
+  // device or the paired partner is iOS, require explicit manual connection just like first-time pairing.
+  const shouldAutoReconnectPeer = useCallback((peerId: string): boolean => {
+    if (isIosDevice()) return false;
+    const paired = pairedDevicesRef.current.find((d) => d.peerId === peerId);
+    if (!paired) return false;
+    return !(paired.isIos === true || isIosDeviceName(paired.name));
+  }, []);
+
   const markSlotAuthenticated = useCallback(
     (slot: PeerSlot, deviceName: string, deviceType: 'desktop' | 'mobile') => {
       if (slot.authRetryTimers.length > 0) {
@@ -785,6 +796,7 @@ export function usePeerTransfer({
         const remoteId = msg.deviceId || slot.remoteId;
         const remoteName = msg.deviceName || 'Thiết bị mới';
         const remoteType: 'desktop' | 'mobile' = msg.deviceType === 'mobile' ? 'mobile' : 'desktop';
+        const remoteIsIos = msg.isIos === true || isIosDeviceName(remoteName);
 
         slot.remoteId = remoteId;
         slot.purpose = 'auth';
@@ -798,6 +810,7 @@ export function usePeerTransfer({
           lastConnected: Date.now(),
           source: 'qr',
           lastTransportId: slot.conn.peer || remoteId,
+          ...(remoteIsIos ? { isIos: true } : {}),
         });
 
         clearPairingSession();
@@ -808,6 +821,7 @@ export function usePeerTransfer({
           deviceId: identityRef.current.deviceId,
           deviceName: identityRef.current.deviceName,
           deviceType: identityRef.current.deviceType,
+          isIos: Boolean(identityRef.current.isIos || isIosDevice()),
         });
 
         markSlotAuthenticated(slot, remoteName, remoteType);
@@ -822,6 +836,7 @@ export function usePeerTransfer({
         const remoteId = msg.deviceId || slot.remoteId;
         const remoteName = msg.deviceName || 'Thiết bị đã ghép đôi';
         const remoteType: 'desktop' | 'mobile' = msg.deviceType === 'mobile' ? 'mobile' : 'desktop';
+        const remoteIsIos = msg.isIos === true || isIosDeviceName(remoteName);
 
         slot.remoteId = remoteId;
         slot.purpose = 'auth';
@@ -835,6 +850,7 @@ export function usePeerTransfer({
           lastConnected: Date.now(),
           source: 'qr',
           lastTransportId: slot.conn.peer || remoteId,
+          ...(remoteIsIos ? { isIos: true } : {}),
         });
 
         cleanPairParamsFromUrl();
@@ -863,6 +879,7 @@ export function usePeerTransfer({
         const incomingId = msg.deviceId || slot.remoteId;
         const incomingName = msg.deviceName || 'Thiết bị kết nối';
         const incomingType: 'desktop' | 'mobile' = msg.deviceType === 'mobile' ? 'mobile' : 'desktop';
+        const incomingIsIos = msg.isIos === true || isIosDeviceName(incomingName);
         const remoteTransport = slot.conn.peer || incomingId;
         slot.remoteId = incomingId;
         slot.deviceName = incomingName;
@@ -876,12 +893,15 @@ export function usePeerTransfer({
             deviceId: identityRef.current.deviceId,
             deviceName: identityRef.current.deviceName,
             deviceType: identityRef.current.deviceType,
+            isIos: Boolean(identityRef.current.isIos || isIosDevice()),
           });
           const now = Date.now();
+          const mergedIsIos = trusted.isIos === true || incomingIsIos;
           if (
             trusted.name !== (incomingName || trusted.name) ||
             trusted.deviceType !== incomingType ||
             trusted.lastTransportId !== remoteTransport ||
+            Boolean(trusted.isIos) !== mergedIsIos ||
             now - trusted.lastConnected > 5000
           ) {
             persistPairedList({
@@ -890,6 +910,7 @@ export function usePeerTransfer({
               deviceType: incomingType,
               lastConnected: now,
               lastTransportId: remoteTransport,
+              ...(mergedIsIos ? { isIos: true } : {}),
             });
           }
           if (!slot.authenticated) {
@@ -916,6 +937,7 @@ export function usePeerTransfer({
             lastConnected: Date.now(),
             source: 'qr',
             lastTransportId: remoteTransport,
+            ...(incomingIsIos ? { isIos: true } : {}),
           });
 
           clearPairingSession();
@@ -927,6 +949,7 @@ export function usePeerTransfer({
             deviceType: identityRef.current.deviceType,
             trustToken,
             source: 'qr',
+            isIos: Boolean(identityRef.current.isIos || isIosDevice()),
           });
           markSlotAuthenticated(slot, incomingName, incomingType);
           activePeerIdRef.current = incomingId;
@@ -960,6 +983,7 @@ export function usePeerTransfer({
         const remoteId = msg.deviceId || slot.remoteId;
         const remoteName = msg.deviceName || slot.deviceName || 'Thiết bị kết nối';
         const remoteType: 'desktop' | 'mobile' = msg.deviceType === 'mobile' ? 'mobile' : 'desktop';
+        const remoteIsIos = msg.isIos === true || isIosDeviceName(remoteName);
         const remoteTransport = slot.conn.peer || remoteId;
         slot.remoteId = remoteId;
 
@@ -967,6 +991,7 @@ export function usePeerTransfer({
         if (msg.trustToken) {
           // Newly approved Wi-Fi/LAN or manual pairing -> persist token on initiator side too
           const isNewPairing = !trusted || trusted.trustToken !== msg.trustToken;
+          const mergedIsIos = trusted?.isIos === true || remoteIsIos;
           persistPairedList({
             peerId: remoteId,
             name: remoteName || trusted?.name || 'Thiết bị đã ghép đôi',
@@ -976,17 +1001,20 @@ export function usePeerTransfer({
             lastConnected: Date.now(),
             source: msg.source || trusted?.source || 'lan',
             lastTransportId: remoteTransport,
+            ...(mergedIsIos ? { isIos: true } : {}),
           });
           if (isNewPairing) {
             onNotifyRef.current(`Đã kết nối & ghi nhớ thiết bị ${remoteName}`, 'success');
           }
         } else if (trusted) {
+          const mergedIsIos = trusted.isIos === true || remoteIsIos;
           persistPairedList({
             ...trusted,
             name: remoteName || trusted.name,
             deviceType: remoteType,
             lastConnected: Date.now(),
             lastTransportId: remoteTransport,
+            ...(mergedIsIos ? { isIos: true } : {}),
           });
         }
         markSlotAuthenticated(slot, remoteName, remoteType);
@@ -1325,6 +1353,7 @@ export function usePeerTransfer({
           trustToken: trusted?.trustToken || '',
           deviceName: identityRef.current.deviceName,
           deviceType: identityRef.current.deviceType,
+          isIos: Boolean(identityRef.current.isIos || isIosDevice()),
         });
       };
 
@@ -1344,6 +1373,7 @@ export function usePeerTransfer({
           deviceId: identityRef.current.deviceId,
           deviceName: identityRef.current.deviceName,
           deviceType: identityRef.current.deviceType,
+          isIos: Boolean(identityRef.current.isIos || isIosDevice()),
         });
       };
 
@@ -1426,10 +1456,10 @@ export function usePeerTransfer({
         connectingSetRef.current.delete(slot.remoteId);
         syncOnlineState();
 
-        // Schedule exponential backoff auto-reconnect for paired devices unless user manually disconnected
+        // Schedule exponential backoff auto-reconnect only for non-iOS paired devices unless manually disconnected
         if (
           mountedRef.current &&
-          pairedDevicesRef.current.some((d) => d.peerId === slot.remoteId) &&
+          shouldAutoReconnectPeer(slot.remoteId) &&
           !manualDisconnectRef.current.has(slot.remoteId)
         ) {
           scheduleReconnectRef.current(slot.remoteId);
@@ -1461,19 +1491,19 @@ export function usePeerTransfer({
       }
       return slot;
     },
-    [handleIncomingData, sendControl, stopSlotTimers, syncOnlineState, updateFileActivity]
+    [handleIncomingData, sendControl, shouldAutoReconnectPeer, stopSlotTimers, syncOnlineState, updateFileActivity]
   );
 
   useEffect(() => {
     setupSlotRef.current = setupSlot;
   }, [setupSlot]);
 
-  // Exponential backoff auto-reconnect (2s, 5s, 10s, 20s, max 30s)
+  // Exponential backoff auto-reconnect (2s, 5s, 10s, 20s, max 30s) for non-iOS OS pairs
   const scheduleReconnect = useCallback(
     (peerId: string) => {
       if (!mountedRef.current) return;
       if (manualDisconnectRef.current.has(peerId)) return;
-      if (!pairedDevicesRef.current.some((d) => d.peerId === peerId)) return;
+      if (!shouldAutoReconnectPeer(peerId)) return;
       if (peerSlotsRef.current.get(peerId)?.conn.open) return;
 
       clearReconnectTimer(peerId);
@@ -1487,7 +1517,7 @@ export function usePeerTransfer({
       }, delay);
       reconnectTimersRef.current.set(peerId, timer);
     },
-    [clearReconnectTimer]
+    [clearReconnectTimer, shouldAutoReconnectPeer]
   );
 
   const dialPairedPeer = useCallback(
@@ -1753,8 +1783,7 @@ export function usePeerTransfer({
       const prevTransport = liveTransportIdsRef.current.get(canonicalPeerId);
       liveTransportIdsRef.current.set(canonicalPeerId, cleanTransport);
 
-      const isPaired = pairedDevicesRef.current.some((d) => d.peerId === canonicalPeerId);
-      if (!isPaired) return;
+      if (!shouldAutoReconnectPeer(canonicalPeerId)) return;
       if (manualDisconnectRef.current.has(canonicalPeerId)) return;
       if (peerSlotsRef.current.get(canonicalPeerId)?.conn.open) return;
 
@@ -1768,7 +1797,7 @@ export function usePeerTransfer({
         });
       }
     },
-    []
+    [shouldAutoReconnectPeer]
   );
 
   useEffect(() => {
@@ -1783,12 +1812,13 @@ export function usePeerTransfer({
     (resetBackoff: boolean, forceRestart = false) => {
       const list = pairedDevicesRef.current;
       for (const device of list) {
+        if (!shouldAutoReconnectPeer(device.peerId)) continue;
         if (!peerSlotsRef.current.get(device.peerId)?.conn.open) {
           dialPairedPeerRef.current(device.peerId, { resetBackoff, forceRestart });
         }
       }
     },
-    []
+    [shouldAutoReconnectPeer]
   );
 
   const pairWithQrPayload = useCallback(
@@ -2120,7 +2150,7 @@ export function usePeerTransfer({
                   mountedRef.current &&
                   !peerSlotsRef.current.get(canonicalId)?.conn.open &&
                   !manualDisconnectRef.current.has(canonicalId) &&
-                  pairedDevicesRef.current.some((d) => d.peerId === canonicalId)
+                  shouldAutoReconnectPeer(canonicalId)
                 ) {
                   scheduleReconnect(canonicalId);
                 }
@@ -2139,7 +2169,7 @@ export function usePeerTransfer({
               if (cachedTransport && cachedTransport !== targetId) {
                 liveTransportIdsRef.current.delete(targetId);
               }
-              if (pairedDevicesRef.current.some((d) => d.peerId === targetId)) {
+              if (shouldAutoReconnectPeer(targetId)) {
                 scheduleReconnect(targetId);
               }
             }
@@ -2156,7 +2186,7 @@ export function usePeerTransfer({
       setErrorMessage(message);
       setConnectionState('error');
     });
-  }, [connectToRoom, destroyPeer, pairWithQrPayload, reconnectAllPaired, scheduleReconnect, setupSlot, stopSlotTimers, syncOnlineState]);
+  }, [connectToRoom, destroyPeer, pairWithQrPayload, reconnectAllPaired, scheduleReconnect, setupSlot, shouldAutoReconnectPeer, stopSlotTimers, syncOnlineState]);
 
   // Initial mount: request persistent storage (prevents iOS eviction), read URL params, and boot Peer
   useEffect(() => {
@@ -2268,7 +2298,7 @@ export function usePeerTransfer({
   }, []);
 
   const pairedRendezvousKey = pairedDevices
-    .map((d) => `${d.peerId}:${d.trustToken}`)
+    .map((d) => `${d.peerId}:${d.trustToken}:${d.isIos ? '1' : '0'}`)
     .sort()
     .join('|');
 
@@ -2377,7 +2407,9 @@ export function usePeerTransfer({
       if (!client.isConnected()) return;
       const targets = targetDevice
         ? [channelMap.get(targetDevice.peerId)].filter((x): x is PairChannelEntry => Boolean(x))
-        : Array.from(channelMap.values());
+        : Array.from(channelMap.values()).filter((entry) =>
+            type === 'bye' ? true : shouldAutoReconnectPeer(entry.device.peerId)
+          );
 
       for (const entry of targets) {
         if (type === 'online') {
@@ -2397,7 +2429,8 @@ export function usePeerTransfer({
         } else if (type === 'who') {
           if (
             !hasHealthySlot(entry.device.peerId) &&
-            !manualDisconnectRef.current.has(entry.device.peerId)
+            !manualDisconnectRef.current.has(entry.device.peerId) &&
+            (Boolean(targetDevice) || shouldAutoReconnectPeer(entry.device.peerId))
           ) {
             const pingPacket: PairSignalPacket = {
               type: 'ping',
@@ -2716,11 +2749,14 @@ export function usePeerTransfer({
         entry.lastPartnerSessionId = msg.sessionId;
 
         if (msg.type === 'ping') {
-          // Always announce ourselves back on our own retained /p topic
-          publishPresence('online', entry.device, true);
+          // Always announce ourselves back on our own retained /p topic for non-iOS auto-reconnect peers
+          if (shouldAutoReconnectPeer(entry.device.peerId)) {
+            publishPresence('online', entry.device, true);
+          }
         }
 
         if (
+          shouldAutoReconnectPeer(entry.device.peerId) &&
           !manualDisconnectRef.current.has(entry.device.peerId) &&
           (!hasHealthySlot(entry.device.peerId) || partnerReloaded)
         ) {
@@ -2836,14 +2872,21 @@ export function usePeerTransfer({
 
     const pollTimer = setInterval(() => {
       if (cancelled || document.visibilityState !== 'visible') return;
-      const hasOfflinePaired = pairedDevicesRef.current.some(
-        (d) => !hasHealthySlot(d.peerId) && !manualDisconnectRef.current.has(d.peerId)
+      const hasOfflineAutoPeer = pairedDevicesRef.current.some(
+        (d) =>
+          shouldAutoReconnectPeer(d.peerId) &&
+          !hasHealthySlot(d.peerId) &&
+          !manualDisconnectRef.current.has(d.peerId)
       );
-      if (!hasOfflinePaired) return;
+      if (!hasOfflineAutoPeer) return;
       client.ensureConnected();
       publishPresence('online', undefined, true);
       channelMap.forEach((entry) => {
-        if (!hasHealthySlot(entry.device.peerId) && !manualDisconnectRef.current.has(entry.device.peerId)) {
+        if (
+          shouldAutoReconnectPeer(entry.device.peerId) &&
+          !hasHealthySlot(entry.device.peerId) &&
+          !manualDisconnectRef.current.has(entry.device.peerId)
+        ) {
           scheduleDirectAttempt(entry, false);
         }
       });
@@ -2871,7 +2914,7 @@ export function usePeerTransfer({
       sendSyncByeRef.current = () => {};
       triggerDirectReconnectRef.current = () => {};
     };
-  }, [pairedRendezvousKey, syncOnlineState]);
+  }, [pairedRendezvousKey, shouldAutoReconnectPeer, syncOnlineState]);
 
   const startAddDevicePairing = useCallback(() => {
     clearPairingSession();
@@ -2921,6 +2964,7 @@ export function usePeerTransfer({
       lastConnected: Date.now(),
       source: 'lan',
       lastTransportId: slot.conn.peer || remoteId,
+      ...(isIosDeviceName(remoteName) ? { isIos: true } : {}),
     });
 
     sendControl(slot.conn, {
@@ -2930,6 +2974,7 @@ export function usePeerTransfer({
       deviceType: identityRef.current.deviceType,
       trustToken,
       source: 'lan',
+      isIos: Boolean(identityRef.current.isIos || isIosDevice()),
     });
     markSlotAuthenticated(slot, remoteName, remoteType);
     activePeerIdRef.current = remoteId;

@@ -1,5 +1,5 @@
 import type { DeviceIdentity, PairedDevice } from '../types/transfer';
-import { detectDeviceName, detectDeviceType } from './format';
+import { detectDeviceName, detectDeviceType, isIosDevice, isIosDeviceName } from './format';
 
 export const IDENTITY_STORAGE_KEY = '2cdrop_identity';
 export const PAIRED_DEVICES_STORAGE_KEY = '2cdrop_paired_devices';
@@ -66,6 +66,7 @@ export function loadOrCreateIdentity(): DeviceIdentity {
                 ? parsed.deviceName.trim().slice(0, 40)
                 : detectDeviceName(),
             deviceType: normalizeBinaryDeviceType(parsed.deviceType),
+            isIos: parsed.isIos === true || isIosDevice(),
           };
           return identity;
         }
@@ -79,6 +80,7 @@ export function loadOrCreateIdentity(): DeviceIdentity {
     deviceId: `2cdrop-${generateUrlSafeRandom(10)}`,
     deviceName: detectDeviceName(),
     deviceType: detectDeviceType() === 'desktop' ? 'desktop' : 'mobile',
+    isIos: isIosDevice(),
   };
 
   try {
@@ -95,6 +97,7 @@ export function saveIdentity(identity: DeviceIdentity): DeviceIdentity {
     deviceId: identity.deviceId,
     deviceName: identity.deviceName.trim().slice(0, 40) || detectDeviceName(),
     deviceType: normalizeBinaryDeviceType(identity.deviceType),
+    isIos: identity.isIos === true || isIosDevice(),
   };
   try {
     localStorage.setItem(IDENTITY_STORAGE_KEY, JSON.stringify(sanitized));
@@ -122,18 +125,26 @@ export function loadPairedDevices(): PairedDevice[] {
           d.trustToken.trim().length > 0
         );
       })
-      .map((d) => ({
-        peerId: d.peerId.trim(),
-        name: typeof d.name === 'string' && d.name.trim() ? d.name.trim().slice(0, 40) : 'Thiết bị đã ghép đôi',
-        deviceType: d.deviceType === 'mobile' ? 'mobile' : 'desktop',
-        trustToken: d.trustToken,
-        autoAccept: d.autoAccept !== false,
-        lastConnected: typeof d.lastConnected === 'number' ? d.lastConnected : Date.now(),
-        ...(d.source === 'qr' || d.source === 'lan' ? { source: d.source } : {}),
-        ...(typeof d.lastTransportId === 'string' && d.lastTransportId.trim().startsWith('2cdrop-')
-          ? { lastTransportId: d.lastTransportId.trim() }
-          : {}),
-      }));
+      .map((d) => {
+        const name =
+          typeof d.name === 'string' && d.name.trim()
+            ? d.name.trim().slice(0, 40)
+            : 'Thiết bị đã ghép đôi';
+        const inferredIos = d.isIos === true || isIosDeviceName(name);
+        return {
+          peerId: d.peerId.trim(),
+          name,
+          deviceType: d.deviceType === 'mobile' ? 'mobile' : 'desktop',
+          trustToken: d.trustToken,
+          autoAccept: d.autoAccept !== false,
+          lastConnected: typeof d.lastConnected === 'number' ? d.lastConnected : Date.now(),
+          ...(d.source === 'qr' || d.source === 'lan' ? { source: d.source } : {}),
+          ...(typeof d.lastTransportId === 'string' && d.lastTransportId.trim().startsWith('2cdrop-')
+            ? { lastTransportId: d.lastTransportId.trim() }
+            : {}),
+          ...(inferredIos ? { isIos: true } : {}),
+        };
+      });
   } catch {
     return [];
   }
@@ -156,9 +167,12 @@ export function upsertPairedDevice(
   const resolvedSource = entry.source ?? existing?.source;
   const resolvedTransport =
     entry.lastTransportId !== undefined ? entry.lastTransportId : existing?.lastTransportId;
+  const resolvedName = entry.name.trim().slice(0, 40) || 'Thiết bị đã ghép đôi';
+  const resolvedIsIos =
+    entry.isIos === true || existing?.isIos === true || isIosDeviceName(resolvedName);
   next.unshift({
     ...entry,
-    name: entry.name.trim().slice(0, 40) || 'Thiết bị đã ghép đôi',
+    name: resolvedName,
     deviceType: entry.deviceType === 'mobile' ? 'mobile' : 'desktop',
     autoAccept: entry.autoAccept !== false,
     lastConnected: entry.lastConnected || Date.now(),
@@ -166,6 +180,7 @@ export function upsertPairedDevice(
     ...(resolvedTransport && resolvedTransport.startsWith('2cdrop-')
       ? { lastTransportId: resolvedTransport }
       : {}),
+    ...(resolvedIsIos ? { isIos: true } : {}),
   });
   savePairedDevices(next);
   return next;

@@ -15,10 +15,12 @@ import {
   X,
 } from 'lucide-react';
 import type { DeviceIdentity, PairingPinSession } from '../types/transfer';
+import { isIosDevice } from '../utils/format';
 
 interface PairedDevicesPanelProps {
   identity: DeviceIdentity;
   hasPairedDevices: boolean;
+  hasAutoReconnectDevices?: boolean;
   hasOnlinePeer: boolean;
   pairingSession: PairingPinSession | null;
   onUpdateDeviceName: (name: string) => void;
@@ -38,6 +40,7 @@ function formatCountdown(remainingMs: number): string {
 export function PairedDevicesPanel({
   identity,
   hasPairedDevices,
+  hasAutoReconnectDevices,
   hasOnlinePeer,
   pairingSession,
   onUpdateDeviceName,
@@ -57,14 +60,16 @@ export function PairedDevicesPanel({
     setNameDraft(identity.deviceName);
   }, [identity.deviceName]);
 
-  // Show pairing QR automatically once on load when no device is currently connected
-  // so everyday users immediately see a QR code ready to scan.
+  // Show pairing QR automatically once on load when no auto-reconnecting peer is ready
+  // (first-time visit, iOS device, or Windows paired only with iOS).
   useEffect(() => {
     if (hasAutoShownQrRef.current) return;
     hasAutoShownQrRef.current = true;
     const params = new URLSearchParams(window.location.search);
     const hasIncomingLink = params.has('pair') || params.has('room');
-    if (!hasPairedDevices && !hasOnlinePeer && !pairingSession && !hasIncomingLink) {
+    const canAutoReconnect = hasAutoReconnectDevices ?? hasPairedDevices;
+    const localIsIos = isIosDevice();
+    if ((!canAutoReconnect || localIsIos) && !hasOnlinePeer && !pairingSession && !hasIncomingLink) {
       onStartPairing();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -127,15 +132,15 @@ export function PairedDevicesPanel({
             </h2>
           </div>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            Quét mã QR 1 lần để ghép đôi — những lần sau mở web sẽ tự kết nối lại.
+            {isIosDevice()
+              ? 'Thiết bị iOS kết nối thủ công mỗi khi mở lại app (quét QR, Wi-Fi/LAN hoặc mã phòng).'
+              : 'Quét mã QR 1 lần để ghép đôi — các hệ điều hành không phải iOS sẽ tự kết nối lại.'}
           </p>
-          {typeof navigator !== 'undefined' &&
-            (/iPhone|iPad|iPod/i.test(navigator.userAgent) ||
-              (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1)) && (
-              <p className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
-                Trên iPhone/iPad: luôn mở bằng cùng 1 trình duyệt (Safari, không Ẩn danh) để giữ ghép đôi. Nếu thêm ra Màn hình chính, cần quét QR 1 lần trên biểu tượng đó.
-              </p>
-            )}
+          {isIosDevice() && (
+            <p className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+              Đã tự nhận diện iOS: khi mở lại app, bạn có thể kết nối lại nhanh bằng mã QR, quét máy ảnh, Wi-Fi/LAN, mã phòng hoặc bấm &ldquo;Kết nối lại&rdquo;. Các hệ điều hành khác vẫn tự động kết nối lại.
+            </p>
+          )}
         </div>
       </div>
 

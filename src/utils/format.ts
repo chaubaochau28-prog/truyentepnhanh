@@ -131,6 +131,19 @@ export function detectDeviceType(): 'mobile' | 'tablet' | 'desktop' {
   return 'desktop';
 }
 
+export function isIosDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/iPhone|iPad|iPod/i.test(ua)) return true;
+  // iPadOS 13+ reports Macintosh in UA with touch support
+  return /Macintosh/i.test(ua) && navigator.maxTouchPoints > 1;
+}
+
+export function isIosDeviceName(name?: string | null): boolean {
+  if (!name) return false;
+  return /\b(iphone|ipad|ipod|ios)\b/i.test(name);
+}
+
 export function extractRoomIdFromScan(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
