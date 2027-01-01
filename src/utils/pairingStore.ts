@@ -107,14 +107,25 @@ export function saveIdentity(identity: DeviceIdentity): DeviceIdentity {
   return sanitized;
 }
 
+export function isEphemeralIosPair(
+  device: Pick<PairedDevice, 'name' | 'isIos'>
+): boolean {
+  return isIosDevice() || device.isIos === true || isIosDeviceName(device.name);
+}
+
 export function loadPairedDevices(): PairedDevice[] {
   if (typeof window === 'undefined') return [];
   try {
+    // On iOS, never load or retain paired devices across sessions
+    if (isIosDevice()) {
+      localStorage.removeItem(PAIRED_DEVICES_STORAGE_KEY);
+      return [];
+    }
     const raw = localStorage.getItem(PAIRED_DEVICES_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
-    return parsed
+    const normalized = parsed
       .filter((item): item is PairedDevice => {
         if (!item || typeof item !== 'object') return false;
         const d = item as Partial<PairedDevice>;
@@ -125,7 +136,7 @@ export function loadPairedDevices(): PairedDevice[] {
           d.trustToken.trim().length > 0
         );
       })
-      .map((d) => {
+      .map((d): PairedDevice => {
         const name =
           typeof d.name === 'string' && d.name.trim()
             ? d.name.trim().slice(0, 40)
@@ -145,6 +156,12 @@ export function loadPairedDevices(): PairedDevice[] {
           ...(inferredIos ? { isIos: true } : {}),
         };
       });
+    // Remove any previously saved iOS partners so they require manual pairing on future opens
+    const cleaned = normalized.filter((d) => !isEphemeralIosPair(d));
+    if (cleaned.length !== normalized.length) {
+      savePairedDevices(cleaned);
+    }
+    return cleaned;
   } catch {
     return [];
   }
@@ -152,7 +169,14 @@ export function loadPairedDevices(): PairedDevice[] {
 
 export function savePairedDevices(devices: PairedDevice[]): void {
   try {
-    localStorage.setItem(PAIRED_DEVICES_STORAGE_KEY, JSON.stringify(devices));
+    const persistable = isIosDevice()
+      ? []
+      : devices.filter((d) => !isEphemeralIosPair(d));
+    if (persistable.length === 0) {
+      localStorage.removeItem(PAIRED_DEVICES_STORAGE_KEY);
+    } else {
+      localStorage.setItem(PAIRED_DEVICES_STORAGE_KEY, JSON.stringify(persistable));
+    }
   } catch {
     // Ignore storage errors
   }
@@ -182,6 +206,7 @@ export function upsertPairedDevice(
       : {}),
     ...(resolvedIsIos ? { isIos: true } : {}),
   });
+  // savePairedDevices strips iOS-involved entries from localStorage while keeping them in memory for the active session
   savePairedDevices(next);
   return next;
 }

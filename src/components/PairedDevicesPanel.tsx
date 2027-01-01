@@ -133,12 +133,12 @@ export function PairedDevicesPanel({
           </div>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
             {isIosDevice()
-              ? 'Thiết bị iOS kết nối thủ công mỗi khi mở lại app (quét QR, Wi-Fi/LAN hoặc mã phòng).'
-              : 'Quét mã QR 1 lần để ghép đôi — các hệ điều hành không phải iOS sẽ tự kết nối lại.'}
+              ? 'Thiết bị iOS không lưu sau khi ngắt kết nối — các lần sau ghép đôi thủ công qua QR, Wi-Fi/LAN hoặc mã phòng.'
+              : 'Quét mã QR 1 lần để ghép đôi — các hệ điều hành không phải iOS sẽ tự lưu và tự kết nối lại.'}
           </p>
           {isIosDevice() && (
             <p className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
-              Đã tự nhận diện iOS: khi mở lại app, bạn có thể kết nối lại nhanh bằng mã QR, quét máy ảnh, Wi-Fi/LAN, mã phòng hoặc bấm &ldquo;Kết nối lại&rdquo;. Các hệ điều hành khác vẫn tự động kết nối lại.
+              Đã tự nhận diện iOS: khi ngắt kết nối sẽ không lưu thiết bị đã ghép đôi. Những lần sau bạn chỉ cần ghép đôi thủ công bằng mã QR, quét máy ảnh, Wi-Fi/LAN hoặc mã phòng.
             </p>
           )}
         </div>

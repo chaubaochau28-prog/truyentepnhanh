@@ -367,9 +367,13 @@ export function PairedDevicesBar({
 
                     <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
                       {isOnline
-                        ? isActive
-                          ? 'Đang sẵn sàng · Mặc định'
-                          : 'Đang sẵn sàng'
+                        ? isManualIos
+                          ? isActive
+                            ? 'Đang nối · Không lưu khi ngắt'
+                            : 'Đang nối · Phiên tạm (iOS)'
+                          : isActive
+                            ? 'Đang sẵn sàng · Mặc định'
+                            : 'Đang sẵn sàng'
                         : isConnecting
                           ? isManualIos
                             ? 'Đang kết nối...'

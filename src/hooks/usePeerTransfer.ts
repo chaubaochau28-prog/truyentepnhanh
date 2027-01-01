@@ -28,6 +28,7 @@ import {
   cleanPairParamsFromUrl,
   generatePairingPin,
   generateTrustToken,
+  isEphemeralIosPair,
   loadOrCreateIdentity,
   loadPairedDevices,
   removePairedDevice,
@@ -590,6 +591,29 @@ export function usePeerTransfer({
     });
   }, []);
 
+  const evictIfEphemeralIosPeer = useCallback(
+    (peerId: string, fallbackName?: string) => {
+      const existing = pairedDevicesRef.current.find((d) => d.peerId === peerId);
+      const isEphemeral =
+        isIosDevice() ||
+        (existing
+          ? isEphemeralIosPair(existing)
+          : isIosDeviceName(fallbackName));
+      if (!isEphemeral || !existing) return;
+      clearReconnectTimer(peerId);
+      cancelProbesForPeer(peerId);
+      connectingSetRef.current.delete(peerId);
+      liveTransportIdsRef.current.delete(peerId);
+      manualDisconnectRef.current.delete(peerId);
+      setPairedDevices((prev) => {
+        const next = removePairedDevice(prev, peerId);
+        pairedDevicesRef.current = next;
+        return next;
+      });
+    },
+    [cancelProbesForPeer, clearReconnectTimer]
+  );
+
   const clearPairingSession = useCallback(() => {
     if (pairPinExpiryTimerRef.current) {
       clearTimeout(pairPinExpiryTimerRef.current);
@@ -1004,7 +1028,13 @@ export function usePeerTransfer({
             ...(mergedIsIos ? { isIos: true } : {}),
           });
           if (isNewPairing) {
-            onNotifyRef.current(`Đã kết nối & ghi nhớ thiết bị ${remoteName}`, 'success');
+            const isEphemeral = isIosDevice() || mergedIsIos;
+            onNotifyRef.current(
+              isEphemeral
+                ? `Đã kết nối với ${remoteName} (sẽ không lưu sau khi ngắt)`
+                : `Đã kết nối & ghi nhớ thiết bị ${remoteName}`,
+              'success'
+            );
           }
         } else if (trusted) {
           const mergedIsIos = trusted.isIos === true || remoteIsIos;
@@ -1446,6 +1476,9 @@ export function usePeerTransfer({
             });
             incomingRef.current.clear();
           }
+
+          // When iOS is involved, forget the paired device as soon as it disconnects
+          evictIfEphemeralIosPeer(slot.remoteId, slot.deviceName);
         }
 
         if (options.onProbeFinished && !isCurrentSlot) {
@@ -1491,7 +1524,7 @@ export function usePeerTransfer({
       }
       return slot;
     },
-    [handleIncomingData, sendControl, shouldAutoReconnectPeer, stopSlotTimers, syncOnlineState, updateFileActivity]
+    [evictIfEphemeralIosPeer, handleIncomingData, sendControl, shouldAutoReconnectPeer, stopSlotTimers, syncOnlineState, updateFileActivity]
   );
 
   useEffect(() => {
@@ -2980,7 +3013,13 @@ export function usePeerTransfer({
     activePeerIdRef.current = remoteId;
     setActivePeerId(remoteId);
     syncOnlineState();
-    onNotifyRef.current(`Đã chấp nhận & ghi nhớ thiết bị ${remoteName}`, 'success');
+    const isEphemeral = isIosDevice() || isIosDeviceName(remoteName);
+    onNotifyRef.current(
+      isEphemeral
+        ? `Đã kết nối với ${remoteName} (sẽ không lưu sau khi ngắt)`
+        : `Đã chấp nhận & ghi nhớ thiết bị ${remoteName}`,
+      'success'
+    );
   }, [markSlotAuthenticated, pendingAuthPrompt, persistPairedList, sendControl, syncOnlineState]);
 
   const rejectPendingAuth = useCallback(() => {
@@ -3061,6 +3100,7 @@ export function usePeerTransfer({
       cancelProbesForPeer(currentId);
       connectingSetRef.current.delete(currentId);
       const slot = peerSlotsRef.current.get(currentId);
+      const slotName = slot?.deviceName;
       if (slot) {
         slot.cancelledProbe = true;
         stopSlotTimers(slot);
@@ -3071,9 +3111,10 @@ export function usePeerTransfer({
         }
         peerSlotsRef.current.delete(currentId);
       }
+      evictIfEphemeralIosPeer(currentId, slotName);
     }
     syncOnlineState();
-  }, [cancelProbesForPeer, clearReconnectTimer, stopSlotTimers, syncOnlineState]);
+  }, [cancelProbesForPeer, clearReconnectTimer, evictIfEphemeralIosPeer, stopSlotTimers, syncOnlineState]);
 
   const regenerateRoom = useCallback(() => {
     idCollisionRetriesRef.current = 0;
