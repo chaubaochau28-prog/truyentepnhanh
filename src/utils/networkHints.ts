@@ -199,6 +199,45 @@ export async function gatherNetworkHintsWithFallback(timeoutMs = 3200): Promise<
 }
 
 /**
+ * Progressive version of gatherNetworkHintsWithFallback:
+ * calls onUpdate the instant the VERY FIRST public IPv4/IPv6 token arrives (~150-250ms)
+ * instead of blocking 3+ seconds for slower dual-stack endpoints to time out.
+ */
+export async function gatherNetworkHintsProgressive(
+  onUpdate: (tokens: string[]) => void,
+  timeoutMs = 2800
+): Promise<string[]> {
+  const v4Tokens = new Set<string>();
+  const v6Tokens = new Set<string>();
+  let lastKey = '';
+
+  const emitIfChanged = (extra: string | null | undefined) => {
+    if (!extra) return;
+    if (extra.startsWith('v4:')) v4Tokens.add(extra);
+    else if (extra.startsWith('v6:')) v6Tokens.add(extra);
+    else return;
+    const sorted = [...Array.from(v4Tokens).sort(), ...Array.from(v6Tokens).sort()].slice(0, 4);
+    const key = sorted.join('|');
+    if (key && key !== lastKey) {
+      lastKey = key;
+      onUpdate(sorted);
+    }
+  };
+
+  await Promise.allSettled([
+    fetchPublicIpToken('https://api4.ipify.org?format=json', timeoutMs).then(emitIfChanged),
+    fetchPublicIpToken('https://api.ipify.org?format=json', timeoutMs).then(emitIfChanged),
+    fetchPublicIpToken('https://api.bigdatacloud.net/data/client-ip', timeoutMs).then(emitIfChanged),
+    fetchPublicIpToken('https://api6.ipify.org?format=json', timeoutMs).then(emitIfChanged),
+    gatherNetworkHints(Math.min(timeoutMs, 1800)).then((list) => {
+      for (const t of list) emitIfChanged(t);
+    }),
+  ]);
+
+  return [...Array.from(v4Tokens).sort(), ...Array.from(v6Tokens).sort()].slice(0, 4);
+}
+
+/**
  * Deterministically hashes a normalized network token using SHA-256 (client-side)
  * so raw IP addresses are never sent to signaling servers or exposed to other devices.
  */

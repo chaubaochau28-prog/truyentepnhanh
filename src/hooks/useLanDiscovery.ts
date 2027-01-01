@@ -2,13 +2,23 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { IncomingPairRequest, LanPeer } from '../types/transfer';
 import { detectDeviceName, detectDeviceType } from '../utils/format';
 import {
-  gatherNetworkHintsWithFallback,
+  gatherNetworkHintsProgressive,
   hashNetworkToken,
 } from '../utils/networkHints';
+import { getSharedMqttSignal } from '../utils/mqttSignal';
 import { P2pLanLobby } from '../utils/p2pLanLobby';
 
 export type DiscoveryStatus = 'connecting' | 'ready' | 'unavailable';
-export type DiscoveryTransport = 'ws+p2p' | 'http+p2p' | 'ws' | 'http' | 'p2p' | 'none';
+export type DiscoveryTransport =
+  | 'ws+mqtt'
+  | 'http+mqtt'
+  | 'mqtt'
+  | 'ws+p2p'
+  | 'http+p2p'
+  | 'ws'
+  | 'http'
+  | 'p2p'
+  | 'none';
 
 interface UseLanDiscoveryOptions {
   roomId: string;
@@ -18,7 +28,43 @@ interface UseLanDiscoveryOptions {
 }
 
 const HTTP_POLL_INTERVAL_MS = 3500;
+const MQTT_ANNOUNCE_INTERVAL_MS = 10000;
+const MQTT_PEER_STALE_MS = 30000;
+const P2P_FALLBACK_DELAY_MS = 3500;
 const DEVICE_NAME_STORAGE_KEY = 'tfnb-device-name';
+
+interface MqttLanRecord extends LanPeer {
+  lastSeen: number;
+}
+
+interface MqttLanMessage {
+  type?: string;
+  id?: string;
+  roomId?: string;
+  deviceId?: string;
+  transportId?: string;
+  deviceName?: string;
+  deviceType?: string;
+  isAvailable?: boolean;
+  reply?: boolean;
+  targetId?: string;
+  fromId?: string;
+  fromName?: string;
+  fromType?: string;
+}
+
+function sanitizeLanDeviceId(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (/^2cdrop-[A-Za-z0-9_-]{6,36}$/.test(trimmed)) return trimmed;
+  const cleaned = trimmed.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (cleaned.length < 4 || cleaned.length > 12) return '';
+  return cleaned;
+}
+
+function sanitizeLanDeviceType(raw: unknown): 'mobile' | 'tablet' | 'desktop' {
+  return raw === 'mobile' || raw === 'tablet' || raw === 'desktop' ? raw : 'desktop';
+}
 
 export function useLanDiscovery({
   roomId,
@@ -28,8 +74,10 @@ export function useLanDiscovery({
 }: UseLanDiscoveryOptions) {
   const [serverStatus, setServerStatus] = useState<DiscoveryStatus>('connecting');
   const [serverTransport, setServerTransport] = useState<'ws' | 'http' | 'none'>('none');
-  const [p2pStatus, setP2pStatus] = useState<DiscoveryStatus>('connecting');
+  const [mqttStatus, setMqttStatus] = useState<DiscoveryStatus>('connecting');
+  const [p2pStatus, setP2pStatus] = useState<DiscoveryStatus>('unavailable');
   const [serverPeers, setServerPeers] = useState<LanPeer[]>([]);
+  const [mqttPeers, setMqttPeers] = useState<LanPeer[]>([]);
   const [p2pPeers, setP2pPeers] = useState<LanPeer[]>([]);
   const [networkCodes, setNetworkCodes] = useState<string[]>([]);
   const [deviceName, setDeviceNameState] = useState<string>(() => {
@@ -44,16 +92,23 @@ export function useLanDiscovery({
 
   const wsRef = useRef<WebSocket | null>(null);
   const selfIdRef = useRef<string>('');
-  const p2pSelfIdRef = useRef<string>(
+  const lanSelfIdRef = useRef<string>(
     typeof crypto !== 'undefined' && crypto.randomUUID
       ? crypto.randomUUID()
-      : `p2p-${Math.random().toString(36).slice(2, 12)}`
+      : `lan-${Math.random().toString(36).slice(2, 12)}`
   );
+  const mqttPeersMapRef = useRef<Map<string, MqttLanRecord>>(new Map());
+  const mqttTopicsRef = useRef<string[]>([]);
+  const mqttUnsubsRef = useRef<Array<() => void>>([]);
+  const mqttConnectedRef = useRef(false);
+  const hashesRef = useRef<string[]>([]);
   const lobbyRef = useRef<P2pLanLobby | null>(null);
+  const p2pFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const serverPeersRef = useRef<LanPeer[]>([]);
+  const mqttPeersRef = useRef<LanPeer[]>([]);
   const p2pPeersRef = useRef<LanPeer[]>([]);
   const stunHintsRef = useRef<string[]>([]);
-  const lastHintKeyRef = useRef<string>('');
+  const lastHashKeyRef = useRef<string>('');
   const lobbyGenRef = useRef<number>(0);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -92,12 +147,78 @@ export function useLanDiscovery({
   }, [serverPeers]);
 
   useEffect(() => {
+    mqttPeersRef.current = mqttPeers;
+  }, [mqttPeers]);
+
+  useEffect(() => {
     p2pPeersRef.current = p2pPeers;
   }, [p2pPeers]);
 
+  const emitMqttPeers = useCallback(() => {
+    const now = Date.now();
+    const list: LanPeer[] = [];
+    mqttPeersMapRef.current.forEach((rec, key) => {
+      if (now - rec.lastSeen > MQTT_PEER_STALE_MS) {
+        mqttPeersMapRef.current.delete(key);
+        return;
+      }
+      list.push({
+        id: rec.id,
+        roomId: rec.roomId,
+        deviceId: rec.deviceId,
+        transportId: rec.transportId,
+        deviceName: rec.deviceName,
+        deviceType: rec.deviceType,
+        isAvailable: rec.isAvailable,
+      });
+    });
+    setMqttPeers(list);
+  }, []);
+
+  const buildMqttAnnouncePayload = useCallback(
+    (wantReply: boolean): string =>
+      JSON.stringify({
+        type: 'announce',
+        id: lanSelfIdRef.current,
+        roomId: roomIdRef.current,
+        deviceId: canonicalIdRef.current || roomIdRef.current,
+        transportId: roomIdRef.current,
+        deviceName: deviceNameRef.current,
+        deviceType: deviceTypeRef.current,
+        isAvailable: isAvailableRef.current,
+        reply: wantReply,
+      }),
+    []
+  );
+
+  const publishMqttAnnounce = useCallback(
+    (wantReply: boolean) => {
+      const client = getSharedMqttSignal();
+      if (!client || !client.isConnected() || !roomIdRef.current) return;
+      const payload = buildMqttAnnouncePayload(wantReply);
+      for (const topic of mqttTopicsRef.current) {
+        client.publish(topic, payload, false);
+      }
+    },
+    [buildMqttAnnouncePayload]
+  );
+
+  const publishMqttBye = useCallback(() => {
+    const client = getSharedMqttSignal();
+    if (!client || !client.isConnected()) return;
+    const payload = JSON.stringify({
+      type: 'bye',
+      id: lanSelfIdRef.current,
+      deviceId: canonicalIdRef.current || roomIdRef.current,
+    });
+    for (const topic of mqttTopicsRef.current) {
+      client.publish(topic, payload, false);
+    }
+  }, []);
+
   const getLobbyProfile = useCallback(
     () => ({
-      selfId: p2pSelfIdRef.current,
+      selfId: lanSelfIdRef.current,
       roomId: roomIdRef.current,
       deviceId: canonicalIdRef.current || roomIdRef.current,
       transportId: roomIdRef.current,
@@ -125,6 +246,56 @@ export function useLanDiscovery({
       pollTimerRef.current = null;
     }
   }, []);
+
+  const teardownP2pLobby = useCallback(() => {
+    if (p2pFallbackTimerRef.current) {
+      clearTimeout(p2pFallbackTimerRef.current);
+      p2pFallbackTimerRef.current = null;
+    }
+    if (lobbyRef.current) {
+      lobbyGenRef.current += 1;
+      lobbyRef.current.destroy();
+      lobbyRef.current = null;
+      setP2pPeers([]);
+      setP2pStatus('unavailable');
+    }
+  }, []);
+
+  const startP2pLobbyFallback = useCallback(
+    (hashes: string[]) => {
+      if (unmountedRef.current || mqttConnectedRef.current || hashes.length === 0) return;
+      if (lobbyRef.current) {
+        lobbyRef.current.refresh();
+        return;
+      }
+      const myGen = (lobbyGenRef.current += 1);
+      setP2pStatus('connecting');
+      lobbyRef.current = new P2pLanLobby(hashes, getLobbyProfile, {
+        onPeersChange: (peers) => {
+          if (!unmountedRef.current && lobbyGenRef.current === myGen) {
+            setP2pPeers(peers);
+          }
+        },
+        onPairRequest: (req) => {
+          if (!unmountedRef.current && lobbyGenRef.current === myGen) {
+            onRequestRef.current?.(req);
+          }
+        },
+        onReady: () => {
+          if (!unmountedRef.current && lobbyGenRef.current === myGen) {
+            setP2pStatus('ready');
+          }
+        },
+        onUnavailable: () => {
+          if (!unmountedRef.current && lobbyGenRef.current === myGen) {
+            setP2pStatus('unavailable');
+            setP2pPeers([]);
+          }
+        },
+      });
+    },
+    [getLobbyProfile]
+  );
 
   const sendWsAnnounce = useCallback(() => {
     const ws = wsRef.current;
@@ -242,7 +413,6 @@ export function useLanDiscovery({
     }
     wsRef.current = ws;
 
-    // If WS handshake takes too long (blocked by proxy or static host), fall back quickly
     const handshakeTimeout = setTimeout(() => {
       if (!opened && wsRef.current === ws) {
         try {
@@ -277,11 +447,10 @@ export function useLanDiscovery({
           onRequestRef.current?.({
             fromId: String(data.fromId || ''),
             fromName: String(data.fromName || 'Thiết bị cùng mạng'),
-            fromType:
-              data.fromType === 'mobile' || data.fromType === 'tablet' || data.fromType === 'desktop'
-                ? data.fromType
-                : 'desktop',
+            fromType: sanitizeLanDeviceType(data.fromType),
             roomId: String(data.roomId),
+            deviceId: typeof data.deviceId === 'string' ? data.deviceId : undefined,
+            transportId: typeof data.transportId === 'string' ? data.transportId : undefined,
           });
         }
       } catch {
@@ -314,98 +483,195 @@ export function useLanDiscovery({
     };
   }, [sendWsAnnounce, startHttpFallback, stopPolling]);
 
-  const initOrUpdateP2pLobby = useCallback(
-    async (tokens: string[]) => {
+  const applyMqttHashes = useCallback(
+    (hashes: string[]) => {
       if (unmountedRef.current) return;
-      if (tokens.length === 0) {
-        setP2pStatus('unavailable');
+      const uniqueHashes = Array.from(new Set(hashes)).slice(0, 2);
+      if (uniqueHashes.length === 0) return;
+
+      const hashKey = uniqueHashes.join('|');
+      if (hashKey === lastHashKeyRef.current && mqttUnsubsRef.current.length > 0) {
+        publishMqttAnnounce(true);
         return;
       }
-      const key = tokens.join('|');
-      if (key === lastHintKeyRef.current && lobbyRef.current) {
-        lobbyRef.current.refresh();
+      lastHashKeyRef.current = hashKey;
+      hashesRef.current = uniqueHashes;
+      setNetworkCodes(uniqueHashes.map((h) => h.slice(0, 4).toUpperCase()));
+
+      // Unsubscribe previous network topics before joining updated ones
+      mqttUnsubsRef.current.forEach((unsub) => unsub());
+      mqttUnsubsRef.current = [];
+      mqttTopicsRef.current = uniqueHashes.map((h) => `2cdrop/v1/lan/${h}`);
+
+      const client = getSharedMqttSignal();
+      if (!client) {
+        setMqttStatus('unavailable');
+        startP2pLobbyFallback(uniqueHashes);
         return;
       }
 
-      const myGen = (lobbyGenRef.current += 1);
-      lastHintKeyRef.current = key;
+      const handleTopicMessage = (topic: string, rawPayload: string) => {
+        if (unmountedRef.current) return;
+        let msg: MqttLanMessage;
+        try {
+          msg = JSON.parse(rawPayload) as MqttLanMessage;
+        } catch {
+          return;
+        }
+        if (!msg || typeof msg.type !== 'string') return;
+        if (msg.id === lanSelfIdRef.current) return;
 
-      const hashes = await Promise.all(tokens.map((t) => hashNetworkToken(t)));
-      if (unmountedRef.current || lobbyGenRef.current !== myGen) return;
-      setNetworkCodes(hashes.slice(0, 2).map((h) => h.slice(0, 4).toUpperCase()));
+        const selfCanonical = (canonicalIdRef.current || roomIdRef.current).trim().toUpperCase();
 
-      lobbyRef.current?.destroy();
-      setP2pStatus('connecting');
-      lobbyRef.current = new P2pLanLobby(hashes, getLobbyProfile, {
-        onPeersChange: (peers) => {
-          if (!unmountedRef.current && lobbyGenRef.current === myGen) {
-            setP2pPeers(peers);
+        if (msg.type === 'bye') {
+          const byeId = sanitizeLanDeviceId(msg.deviceId);
+          if (byeId && mqttPeersMapRef.current.delete(byeId.toUpperCase())) {
+            emitMqttPeers();
           }
-        },
-        onPairRequest: (req) => {
-          if (!unmountedRef.current && lobbyGenRef.current === myGen) {
-            onRequestRef.current?.(req);
+          return;
+        }
+
+        if (msg.type === 'announce') {
+          const peerRoom = sanitizeLanDeviceId(msg.roomId);
+          if (!peerRoom) return;
+          const peerCanonical = sanitizeLanDeviceId(msg.deviceId) || peerRoom;
+          if (peerCanonical.toUpperCase() === selfCanonical) return;
+          const peerTransport = sanitizeLanDeviceId(msg.transportId) || peerRoom;
+          const key = peerCanonical.toUpperCase();
+          const isNew = !mqttPeersMapRef.current.has(key);
+
+          mqttPeersMapRef.current.set(key, {
+            id: typeof msg.id === 'string' && msg.id.length >= 6 ? msg.id.slice(0, 64) : peerCanonical,
+            roomId: peerRoom,
+            deviceId: peerCanonical,
+            transportId: peerTransport,
+            deviceName:
+              typeof msg.deviceName === 'string' && msg.deviceName.trim()
+                ? msg.deviceName.trim().slice(0, 60)
+                : 'Thiết bị nội bộ',
+            deviceType: sanitizeLanDeviceType(msg.deviceType),
+            isAvailable: msg.isAvailable !== false,
+            lastSeen: Date.now(),
+          });
+          emitMqttPeers();
+
+          // Reply immediately once so BOTH devices appear in < 400ms
+          if (msg.reply || isNew) {
+            client.publish(topic, buildMqttAnnouncePayload(false), false);
           }
-        },
-        onReady: () => {
-          if (!unmountedRef.current && lobbyGenRef.current === myGen) {
-            setP2pStatus('ready');
+          return;
+        }
+
+        if (msg.type === 'pair:request' && msg.targetId === lanSelfIdRef.current) {
+          const peerRoom = sanitizeLanDeviceId(msg.roomId);
+          if (!peerRoom) return;
+          onRequestRef.current?.({
+            fromId: typeof msg.fromId === 'string' ? msg.fromId : '',
+            fromName:
+              typeof msg.fromName === 'string' && msg.fromName.trim()
+                ? msg.fromName.trim().slice(0, 60)
+                : 'Thiết bị cùng mạng',
+            fromType: sanitizeLanDeviceType(msg.fromType),
+            roomId: peerRoom,
+            deviceId: sanitizeLanDeviceId(msg.deviceId) || peerRoom,
+            transportId: sanitizeLanDeviceId(msg.transportId) || peerRoom,
+          });
+        }
+      };
+
+      for (const topic of mqttTopicsRef.current) {
+        const unsub = client.subscribe(topic, handleTopicMessage);
+        mqttUnsubsRef.current.push(unsub);
+      }
+
+      if (client.isConnected()) {
+        publishMqttAnnounce(true);
+      } else {
+        client.ensureConnected();
+        if (p2pFallbackTimerRef.current) clearTimeout(p2pFallbackTimerRef.current);
+        p2pFallbackTimerRef.current = setTimeout(() => {
+          if (!unmountedRef.current && !mqttConnectedRef.current) {
+            startP2pLobbyFallback(uniqueHashes);
           }
-        },
-        onUnavailable: () => {
-          if (!unmountedRef.current && lobbyGenRef.current === myGen) {
-            setP2pStatus('unavailable');
-            setP2pPeers([]);
-          }
-        },
-      });
+        }, P2P_FALLBACK_DELAY_MS);
+      }
     },
-    [getLobbyProfile]
+    [buildMqttAnnouncePayload, emitMqttPeers, publishMqttAnnounce, startP2pLobbyFallback]
   );
 
-  // Gather public IPv4/IPv6 tokens (STUN + ipify fallback) to power both dual-stack server matching
-  // and the serverless PeerJS Wi-Fi lobby (works on ais-pre, GitHub Pages, Firebase Hosting, PWAs).
-  // Automatically retries if initial discovery returned empty/partial tokens or lobby was torn down.
+  // Track shared MQTT connection status (lightweight single WS shared with paired-device rendezvous)
+  useEffect(() => {
+    const client = getSharedMqttSignal();
+    if (!client) {
+      setMqttStatus('unavailable');
+      return;
+    }
+
+    const unsubStatus = client.onStatusChange((connected) => {
+      if (unmountedRef.current) return;
+      mqttConnectedRef.current = connected;
+      if (connected) {
+        setMqttStatus('ready');
+        teardownP2pLobby();
+        publishMqttAnnounce(true);
+      } else {
+        setMqttStatus('connecting');
+      }
+    });
+
+    const announceTimer = setInterval(() => {
+      if (unmountedRef.current || document.visibilityState === 'hidden') return;
+      emitMqttPeers();
+      if (mqttConnectedRef.current) {
+        publishMqttAnnounce(mqttPeersRef.current.length === 0);
+      }
+    }, MQTT_ANNOUNCE_INTERVAL_MS);
+
+    return () => {
+      unsubStatus();
+      clearInterval(announceTimer);
+    };
+  }, [emitMqttPeers, publishMqttAnnounce, teardownP2pLobby]);
+
+  // Progressive dual-stack network hint discovery:
+  // joins Wi-Fi topic the INSTANT the first IPv4/IPv6 hint arrives (~180ms)
   useEffect(() => {
     let active = true;
 
-    let dualStackRetries = 0;
-
-    const runDiscoveryProbe = (isBackground = false) => {
-      void gatherNetworkHintsWithFallback(3200).then((hints) => {
-        if (!active || unmountedRef.current) return;
-        if (hints.length > 0) {
-          if (isBackground && hints.length < stunHintsRef.current.length && lobbyRef.current) {
-            lobbyRef.current.refresh();
-            return;
-          }
-          stunHintsRef.current = hints;
-          if (modeRef.current === 'ws') {
-            sendWsAnnounce();
-          } else if (modeRef.current === 'http') {
-            void sendHttpAnnounce();
-          }
-          void initOrUpdateP2pLobby(hints);
-        } else if (!lobbyRef.current) {
-          setP2pStatus('unavailable');
+    const runDiscoveryProbe = () => {
+      void gatherNetworkHintsProgressive((hints) => {
+        if (!active || unmountedRef.current || hints.length === 0) return;
+        stunHintsRef.current = hints;
+        if (modeRef.current === 'ws') {
+          sendWsAnnounce();
+        } else if (modeRef.current === 'http') {
+          void sendHttpAnnounce();
         }
-      });
+        void Promise.all(hints.map((t) => hashNetworkToken(t))).then((hashes) => {
+          if (!active || unmountedRef.current) return;
+          applyMqttHashes(hashes);
+        });
+      }, 2800);
     };
 
-    runDiscoveryProbe(false);
+    runDiscoveryProbe();
 
-    // Auto-scan background loop so devices opening at different times or recovering from
-    // slow mobile DNS/Wi-Fi always find each other without manual refresh clicks.
+    // Light background retry only when no device has been discovered yet
     const autoScanTimer = setInterval(() => {
       if (!active || unmountedRef.current || document.visibilityState === 'hidden') return;
-      const missingPeers = p2pPeersRef.current.length === 0 && serverPeersRef.current.length === 0;
-      const needsEmptyHints = !lobbyRef.current || stunHintsRef.current.length === 0;
-      const needsDualStack = missingPeers && stunHintsRef.current.length < 2 && dualStackRetries < 3;
-      if (needsEmptyHints || needsDualStack) {
-        if (needsDualStack && !needsEmptyHints) dualStackRetries += 1;
-        runDiscoveryProbe(true);
+      const missingPeers =
+        mqttPeersRef.current.length === 0 &&
+        serverPeersRef.current.length === 0 &&
+        p2pPeersRef.current.length === 0;
+      if (hashesRef.current.length === 0) {
+        runDiscoveryProbe();
       } else if (missingPeers) {
-        lobbyRef.current?.refresh();
+        if (mqttConnectedRef.current) {
+          publishMqttAnnounce(true);
+        } else {
+          getSharedMqttSignal()?.ensureConnected();
+          lobbyRef.current?.refresh();
+        }
         if (modeRef.current === 'ws' && wsRef.current?.readyState === WebSocket.OPEN) {
           sendWsAnnounce();
           try {
@@ -423,7 +689,7 @@ export function useLanDiscovery({
       active = false;
       clearInterval(autoScanTimer);
     };
-  }, [initOrUpdateP2pLobby, sendHttpAnnounce, sendWsAnnounce]);
+  }, [applyMqttHashes, publishMqttAnnounce, sendHttpAnnounce, sendWsAnnounce]);
 
   // Initial mount & clean exit lifecycle
   useEffect(() => {
@@ -431,16 +697,14 @@ export function useLanDiscovery({
     connectWs();
 
     const handleLeave = () => {
+      publishMqttBye();
       if (modeRef.current === 'http' && selfIdRef.current && navigator.sendBeacon) {
         const blob = new Blob([JSON.stringify({ peerId: selfIdRef.current })], {
           type: 'application/json',
         });
         navigator.sendBeacon('/api/discovery/leave', blob);
       }
-      lobbyGenRef.current += 1;
-      lobbyRef.current?.destroy();
-      lobbyRef.current = null;
-      lastHintKeyRef.current = '';
+      teardownP2pLobby();
     };
 
     const wakeDiscovery = () => {
@@ -452,15 +716,18 @@ export function useLanDiscovery({
         retryCountRef.current = 0;
         connectWs();
       }
-      if (lobbyRef.current) {
-        lobbyRef.current.refresh();
+      const client = getSharedMqttSignal();
+      client?.ensureConnected();
+      if (hashesRef.current.length > 0) {
+        applyMqttHashes(hashesRef.current);
       } else {
-        // Recreate lobby immediately if it was destroyed by iOS pagehide/bfcache
-        void gatherNetworkHintsWithFallback(3000).then((hints) => {
-          if (unmountedRef.current) return;
-          if (hints.length > 0) stunHintsRef.current = hints;
-          void initOrUpdateP2pLobby(hints);
-        });
+        void gatherNetworkHintsProgressive((hints) => {
+          if (unmountedRef.current || hints.length === 0) return;
+          stunHintsRef.current = hints;
+          void Promise.all(hints.map((t) => hashNetworkToken(t))).then((hashes) => {
+            if (!unmountedRef.current) applyMqttHashes(hashes);
+          });
+        }, 2500);
       }
     };
 
@@ -478,12 +745,18 @@ export function useLanDiscovery({
 
     const handleOnline = () => {
       retryCountRef.current = 0;
+      lastHashKeyRef.current = '';
+      mqttPeersMapRef.current.clear();
+      setMqttPeers([]);
       connectWs();
-      void gatherNetworkHintsWithFallback(3000).then((hints) => {
-        if (unmountedRef.current) return;
+      getSharedMqttSignal()?.ensureConnected();
+      void gatherNetworkHintsProgressive((hints) => {
+        if (unmountedRef.current || hints.length === 0) return;
         stunHintsRef.current = hints;
-        void initOrUpdateP2pLobby(hints);
-      });
+        void Promise.all(hints.map((t) => hashNetworkToken(t))).then((hashes) => {
+          if (!unmountedRef.current) applyMqttHashes(hashes);
+        });
+      }, 2800);
     };
 
     window.addEventListener('pagehide', handleLeave);
@@ -494,6 +767,8 @@ export function useLanDiscovery({
     return () => {
       unmountedRef.current = true;
       handleLeave();
+      mqttUnsubsRef.current.forEach((unsub) => unsub());
+      mqttUnsubsRef.current = [];
       window.removeEventListener('pagehide', handleLeave);
       window.removeEventListener('pageshow', handlePageShow);
       document.removeEventListener('visibilitychange', handleVisibility);
@@ -509,7 +784,7 @@ export function useLanDiscovery({
         wsRef.current = null;
       }
     };
-  }, [connectWs, initOrUpdateP2pLobby, sendHttpAnnounce, sendWsAnnounce, stopPolling]);
+  }, [applyMqttHashes, connectWs, publishMqttBye, sendHttpAnnounce, sendWsAnnounce, stopPolling, teardownP2pLobby]);
 
   // Re-announce whenever roomId, availability, or custom deviceName changes
   useEffect(() => {
@@ -520,15 +795,22 @@ export function useLanDiscovery({
         void sendHttpAnnounce();
       }
     }
+    if (mqttStatus === 'ready') {
+      publishMqttAnnounce(false);
+    }
     if (p2pStatus === 'ready') {
       lobbyRef.current?.notifyProfileChange();
     }
-  }, [roomId, isConnected, deviceName, serverStatus, p2pStatus, sendWsAnnounce, sendHttpAnnounce]);
+  }, [roomId, isConnected, deviceName, serverStatus, mqttStatus, p2pStatus, publishMqttAnnounce, sendWsAnnounce, sendHttpAnnounce]);
 
   const refresh = useCallback(() => {
-    void gatherNetworkHintsWithFallback(2000).then((hints) => {
-      if (unmountedRef.current) return;
-      if (hints.length > 0) stunHintsRef.current = hints;
+    getSharedMqttSignal()?.ensureConnected();
+    if (mqttConnectedRef.current && mqttTopicsRef.current.length > 0) {
+      publishMqttAnnounce(true);
+    }
+    void gatherNetworkHintsProgressive((hints) => {
+      if (unmountedRef.current || hints.length === 0) return;
+      stunHintsRef.current = hints;
       if (modeRef.current === 'ws' && wsRef.current?.readyState === WebSocket.OPEN) {
         sendWsAnnounce();
         try {
@@ -542,22 +824,24 @@ export function useLanDiscovery({
         retryCountRef.current = 0;
         connectWs();
       }
-      void initOrUpdateP2pLobby(hints);
-    });
-  }, [connectWs, initOrUpdateP2pLobby, sendHttpAnnounce, sendWsAnnounce]);
+      void Promise.all(hints.map((t) => hashNetworkToken(t))).then((hashes) => {
+        if (!unmountedRef.current) applyMqttHashes(hashes);
+      });
+    }, 2400);
+  }, [applyMqttHashes, connectWs, publishMqttAnnounce, sendHttpAnnounce, sendWsAnnounce]);
 
   const sendPairRequest = useCallback((targetId: string) => {
-    // Route request through whichever discovery plane holds this peer
     const inServer = serverPeersRef.current.some((p) => p.id === targetId);
+    const inMqtt = mqttPeersRef.current.some((p) => p.id === targetId);
     const inP2p = p2pPeersRef.current.some((p) => p.id === targetId);
 
-    if (inServer || !inP2p) {
+    if (inServer || (!inMqtt && !inP2p)) {
       if (modeRef.current === 'ws' && wsRef.current?.readyState === WebSocket.OPEN) {
         try {
           wsRef.current.send(JSON.stringify({ type: 'pair:request', targetId }));
           return true;
         } catch {
-          // Fall through to P2P
+          // Fall through
         }
       }
       if (modeRef.current === 'http' && selfIdRef.current && inServer) {
@@ -570,18 +854,39 @@ export function useLanDiscovery({
       }
     }
 
+    if (inMqtt && mqttConnectedRef.current) {
+      const client = getSharedMqttSignal();
+      if (client) {
+        const payload = JSON.stringify({
+          type: 'pair:request',
+          targetId,
+          fromId: lanSelfIdRef.current,
+          fromName: deviceNameRef.current,
+          fromType: deviceTypeRef.current,
+          roomId: roomIdRef.current,
+          deviceId: canonicalIdRef.current || roomIdRef.current,
+          transportId: roomIdRef.current,
+        });
+        let sent = false;
+        for (const topic of mqttTopicsRef.current) {
+          if (client.publish(topic, payload, false)) sent = true;
+        }
+        if (sent) return true;
+      }
+    }
+
     if (lobbyRef.current) {
       return lobbyRef.current.sendPairRequest(targetId);
     }
     return false;
   }, []);
 
-  // Merge peers from server discovery and serverless P2P Wi-Fi lobby, deduplicated by canonical deviceId
+  // Merge peers from server, instant MQTT Wi-Fi bus, and P2P fallback, deduplicated by canonical deviceId
   const nearbyDevices: LanPeer[] = [];
   const seenKeys = new Set<string>();
   const normalizedSelfKey = (canonicalDeviceId || roomId).trim().toUpperCase();
   const normalizedSelfRoom = roomId.trim().toUpperCase();
-  for (const peer of [...serverPeers, ...p2pPeers]) {
+  for (const peer of [...serverPeers, ...mqttPeers, ...p2pPeers]) {
     const peerKey = (peer.deviceId || peer.roomId).trim().toUpperCase();
     const peerRoom = peer.roomId.trim().toUpperCase();
     if (
@@ -601,22 +906,28 @@ export function useLanDiscovery({
   }
 
   const status: DiscoveryStatus =
-    serverStatus === 'ready' || p2pStatus === 'ready'
+    serverStatus === 'ready' || mqttStatus === 'ready' || p2pStatus === 'ready'
       ? 'ready'
-      : serverStatus === 'connecting' || p2pStatus === 'connecting'
+      : serverStatus === 'connecting' || mqttStatus === 'connecting' || p2pStatus === 'connecting'
         ? 'connecting'
         : 'unavailable';
 
   const transport: DiscoveryTransport =
-    serverTransport === 'ws' && p2pStatus === 'ready'
-      ? 'ws+p2p'
-      : serverTransport === 'http' && p2pStatus === 'ready'
-        ? 'http+p2p'
-        : serverTransport !== 'none'
-          ? serverTransport
-          : p2pStatus === 'ready'
-            ? 'p2p'
-            : 'none';
+    serverTransport === 'ws' && mqttStatus === 'ready'
+      ? 'ws+mqtt'
+      : serverTransport === 'http' && mqttStatus === 'ready'
+        ? 'http+mqtt'
+        : mqttStatus === 'ready'
+          ? 'mqtt'
+          : serverTransport === 'ws' && p2pStatus === 'ready'
+            ? 'ws+p2p'
+            : serverTransport === 'http' && p2pStatus === 'ready'
+              ? 'http+p2p'
+              : serverTransport !== 'none'
+                ? serverTransport
+                : p2pStatus === 'ready'
+                  ? 'p2p'
+                  : 'none';
 
   return {
     status,

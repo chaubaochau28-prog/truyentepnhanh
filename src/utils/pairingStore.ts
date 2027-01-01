@@ -4,7 +4,7 @@ import { detectDeviceName, detectDeviceType } from './format';
 export const IDENTITY_STORAGE_KEY = '2cdrop_identity';
 export const PAIRED_DEVICES_STORAGE_KEY = '2cdrop_paired_devices';
 export const TAB_LOCK_CHANNEL_NAME = '2cdrop_tab_lock';
-export const PAIRING_PIN_TTL_MS = 2 * 60 * 1000; // 2 minutes
+export const PAIRING_PIN_TTL_MS = 5 * 60 * 1000; // 5 minutes (also auto-renews while QR is open)
 
 const URL_SAFE_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 

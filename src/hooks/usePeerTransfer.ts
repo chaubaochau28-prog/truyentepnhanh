@@ -32,6 +32,12 @@ import {
   saveIdentity,
   upsertPairedDevice,
 } from '../utils/pairingStore';
+import {
+  decryptSignalPayload,
+  encryptSignalPayload,
+  getPairChannelCrypto,
+  getSharedMqttSignal,
+} from '../utils/mqttSignal';
 
 const CHUNK_SIZE = 128 * 1024; // 128 KB per WebRTC chunk
 const HIGH_WATER_MARK = 1024 * 1024; // 1 MB buffer ceiling
@@ -54,6 +60,17 @@ const AUTH_HANDSHAKE_TIMEOUT_MS = 6000;
 const AUTH_RETRY_DELAYS_MS = [700, 2200] as const;
 const GLARE_WINDOW_MS = 12000;
 const MAX_PROBE_CANDIDATES = 4;
+const MQTT_PRESENCE_MAX_AGE_MS = 10 * 60 * 1000;
+const MQTT_RENDEZVOUS_POLL_MS = 18000;
+
+interface PairSignalPacket {
+  type: 'online' | 'who' | 'bye';
+  deviceId: string;
+  transportId: string;
+  deviceName: string;
+  deviceType: 'desktop' | 'mobile';
+  ts: number;
+}
 
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -597,6 +614,10 @@ export function usePeerTransfer({
 
   const scheduleReconnectRef = useRef<(peerId: string) => void>(() => {});
   const dialPairedPeerRef = useRef<(peerId: string, options?: DialOptions) => void>(() => {});
+  const publishPairPresenceRef = useRef<
+    (type: 'online' | 'who' | 'bye', targetDevice?: PairedDevice, retain?: boolean) => void
+  >(() => {});
+  const sendSyncByeRef = useRef<() => void>(() => {});
 
   const markSlotAuthenticated = useCallback(
     (slot: PeerSlot, deviceName: string, deviceType: 'desktop' | 'mobile') => {
@@ -835,6 +856,44 @@ export function usePeerTransfer({
           if (!slot.authenticated) {
             markSlotAuthenticated(slot, incomingName, incomingType);
           }
+          return;
+        }
+
+        // If the user currently has their "Tạo mã QR để kết nối" screen open and the other
+        // phone just scanned it (even via a legacy ?room= link), auto-accept immediately
+        // with zero extra button click required on the scanned device.
+        const activePairing = pairingSessionRef.current;
+        if (activePairing && Date.now() <= activePairing.expiresAt) {
+          const trustToken = generateTrustToken();
+          slot.remoteId = incomingId;
+          slot.purpose = 'auth';
+
+          persistPairedList({
+            peerId: incomingId,
+            name: incomingName,
+            deviceType: incomingType,
+            trustToken,
+            autoAccept: true,
+            lastConnected: Date.now(),
+            source: 'qr',
+            lastTransportId: remoteTransport,
+          });
+
+          clearPairingSession();
+
+          sendControl(slot.conn, {
+            type: 'AUTH_OK',
+            deviceId: identityRef.current.deviceId,
+            deviceName: identityRef.current.deviceName,
+            deviceType: identityRef.current.deviceType,
+            trustToken,
+            source: 'qr',
+          });
+          markSlotAuthenticated(slot, incomingName, incomingType);
+          activePeerIdRef.current = incomingId;
+          setActivePeerId(incomingId);
+          syncOnlineState();
+          onNotifyRef.current(`Đã tự động chấp nhận ghép đôi với ${incomingName}`, 'success');
           return;
         }
 
@@ -1906,6 +1965,11 @@ export function usePeerTransfer({
       // probing base ID + deterministic slots (-1, -2, -3) + cached transportId
       reconnectAllPaired(true);
 
+      // Broadcast our exact live transportId over encrypted MQTT rendezvous so paired
+      // Windows <-> iOS devices find each other immediately even on fallback slots.
+      publishPairPresenceRef.current('online', undefined, true);
+      publishPairPresenceRef.current('who', undefined, false);
+
       // If running temporarily on a fallback slot because PeerJS cloud held a stale
       // zombie socket after reload/iOS wake, quietly reclaim the exact fixed deviceId when completely idle.
       if (isFallback) {
@@ -2076,11 +2140,13 @@ export function usePeerTransfer({
     // Release PeerJS signaling ID cleanly on pagehide/beforeunload (essential on iOS Safari)
     // so reloading or switching apps does not hold a zombie unavailable-id on 0.peerjs.com.
     const handleCleanShutdown = () => {
+      sendSyncByeRef.current();
       destroyPeer();
     };
 
     // Instant reconnect on tab wake / screen unlock, focus, bfcache restore (iOS), or Wi-Fi change
     const wakeAndReconnect = () => {
+      getSharedMqttSignal()?.ensureConnected();
       const peer = peerRef.current;
       if (!peer || peer.destroyed) {
         idCollisionRetriesRef.current = 0;
@@ -2117,6 +2183,8 @@ export function usePeerTransfer({
           }, WAKE_PING_TIMEOUT_MS);
         }
       });
+      publishPairPresenceRef.current('online', undefined, true);
+      publishPairPresenceRef.current('who', undefined, false);
       reconnectAllPaired(true, false);
     };
 
@@ -2156,6 +2224,201 @@ export function usePeerTransfer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const pairedRendezvousKey = pairedDevices
+    .map((d) => `${d.peerId}:${d.trustToken}`)
+    .sort()
+    .join('|');
+
+  // Encrypted MQTT-over-WSS paired-device live-ID rendezvous.
+  // Solves Windows <-> iOS Open #2+ blindness caused by PeerJS zombie IDs by exchanging
+  // each device's exact live transportId inside an AES-GCM-256 channel keyed by trustToken.
+  useEffect(() => {
+    const client = getSharedMqttSignal();
+    const activePaired = pairedDevicesRef.current.filter(
+      (d) => Boolean(d.peerId && d.trustToken)
+    );
+    if (!client || activePaired.length === 0) {
+      publishPairPresenceRef.current = () => {};
+      sendSyncByeRef.current = () => {};
+      return;
+    }
+
+    let cancelled = false;
+    const unsubs: Array<() => void> = [];
+    const channelMap = new Map<
+      string,
+      { device: PairedDevice; topic: string; aesKey: CryptoKey }
+    >();
+    const cachedByePackets = new Map<string, { topic: string; encoded: string }>();
+
+    const prepareByePacket = async (
+      peerId: string,
+      topic: string,
+      aesKey: CryptoKey,
+      transportId: string
+    ) => {
+      if (!transportId) return;
+      const packet: PairSignalPacket = {
+        type: 'bye',
+        deviceId: identityRef.current.deviceId,
+        transportId,
+        deviceName: identityRef.current.deviceName,
+        deviceType: identityRef.current.deviceType,
+        ts: Date.now(),
+      };
+      const encoded = await encryptSignalPayload(aesKey, packet);
+      if (encoded && !cancelled) {
+        cachedByePackets.set(peerId, { topic, encoded });
+      }
+    };
+
+    const publishPresence = (
+      type: 'online' | 'who' | 'bye',
+      targetDevice?: PairedDevice,
+      retain = false
+    ) => {
+      if (!client.isConnected()) return;
+      const transportId = transportPeerIdRef.current;
+      if (type !== 'bye' && (!peerRef.current?.open || !transportId.startsWith('2cdrop-'))) {
+        return;
+      }
+
+      const targets = targetDevice
+        ? [channelMap.get(targetDevice.peerId)].filter(
+            (x): x is { device: PairedDevice; topic: string; aesKey: CryptoKey } => Boolean(x)
+          )
+        : Array.from(channelMap.values());
+
+      for (const entry of targets) {
+        const packet: PairSignalPacket = {
+          type,
+          deviceId: identityRef.current.deviceId,
+          transportId,
+          deviceName: identityRef.current.deviceName,
+          deviceType: identityRef.current.deviceType,
+          ts: Date.now(),
+        };
+        if (type === 'online') {
+          void prepareByePacket(entry.device.peerId, entry.topic, entry.aesKey, transportId);
+        }
+        void encryptSignalPayload(entry.aesKey, packet).then((encoded) => {
+          if (!encoded || cancelled || !client.isConnected()) return;
+          client.publish(entry.topic, encoded, retain);
+        });
+      }
+    };
+
+    const sendSyncBye = () => {
+      if (!client.isConnected()) return;
+      cachedByePackets.forEach(({ topic, encoded }) => {
+        client.publish(topic, encoded, true);
+      });
+    };
+
+    publishPairPresenceRef.current = publishPresence;
+    sendSyncByeRef.current = sendSyncBye;
+
+    const setupChannels = async () => {
+      for (const device of activePaired) {
+        const cryptoInfo = await getPairChannelCrypto(device.trustToken);
+        if (cancelled || !cryptoInfo) continue;
+
+        channelMap.set(device.peerId, {
+          device,
+          topic: cryptoInfo.topic,
+          aesKey: cryptoInfo.aesKey,
+        });
+
+        if (transportPeerIdRef.current.startsWith('2cdrop-')) {
+          void prepareByePacket(
+            device.peerId,
+            cryptoInfo.topic,
+            cryptoInfo.aesKey,
+            transportPeerIdRef.current
+          );
+        }
+
+        const unsub = client.subscribe(cryptoInfo.topic, (_topic, encoded) => {
+          if (cancelled) return;
+          void decryptSignalPayload<PairSignalPacket>(cryptoInfo.aesKey, encoded).then((msg) => {
+            if (cancelled || !msg) return;
+            if (msg.deviceId === identityRef.current.deviceId) return;
+            if (msg.deviceId !== device.peerId) return;
+            if (typeof msg.transportId !== 'string' || !msg.transportId.startsWith('2cdrop-')) {
+              return;
+            }
+
+            if (msg.type === 'bye') {
+              if (liveTransportIdsRef.current.get(device.peerId) === msg.transportId) {
+                liveTransportIdsRef.current.delete(device.peerId);
+              }
+              return;
+            }
+
+            const ageMs = Date.now() - (Number(msg.ts) || 0);
+            if (ageMs > MQTT_PRESENCE_MAX_AGE_MS || ageMs < -5 * 60 * 1000) {
+              return;
+            }
+
+            liveTransportIdsRef.current.set(device.peerId, msg.transportId);
+
+            if (msg.type === 'who' && peerRef.current?.open) {
+              publishPresence('online', device, false);
+            }
+
+            if (
+              !peerSlotsRef.current.get(device.peerId)?.conn.open &&
+              !manualDisconnectRef.current.has(device.peerId)
+            ) {
+              dialPairedPeerRef.current(device.peerId, {
+                resetBackoff: true,
+                forceRestart: false,
+                extraHintId: msg.transportId,
+              });
+            }
+          });
+        });
+
+        unsubs.push(unsub);
+      }
+
+      if (!cancelled && client.isConnected()) {
+        publishPresence('online', undefined, true);
+        publishPresence('who', undefined, false);
+      }
+    };
+
+    void setupChannels();
+
+    const unsubStatus = client.onStatusChange((connected) => {
+      if (connected && !cancelled) {
+        publishPresence('online', undefined, true);
+        publishPresence('who', undefined, false);
+      }
+    });
+
+    const pollTimer = setInterval(() => {
+      if (cancelled || document.visibilityState !== 'visible') return;
+      const hasOfflinePaired = pairedDevicesRef.current.some(
+        (d) =>
+          !peerSlotsRef.current.get(d.peerId)?.conn.open &&
+          !manualDisconnectRef.current.has(d.peerId)
+      );
+      if (!hasOfflinePaired) return;
+      client.ensureConnected();
+      publishPresence('who', undefined, false);
+    }, MQTT_RENDEZVOUS_POLL_MS);
+
+    return () => {
+      cancelled = true;
+      clearInterval(pollTimer);
+      unsubStatus();
+      unsubs.forEach((fn) => fn());
+      publishPairPresenceRef.current = () => {};
+      sendSyncByeRef.current = () => {};
+    };
+  }, [pairedRendezvousKey]);
+
   const startAddDevicePairing = useCallback(() => {
     clearPairingSession();
     const pin = generatePairingPin();
@@ -2169,10 +2432,11 @@ export function usePeerTransfer({
     setPairingSession(session);
     pairingSessionRef.current = session;
 
+    // Auto-renew the QR PIN seamlessly while the QR modal/card stays open so a scanning
+    // phone never hits an expired PIN error.
     pairPinExpiryTimerRef.current = setTimeout(() => {
-      setPairingSession((prev) => (prev?.pin === pin ? null : prev));
-      if (pairingSessionRef.current?.pin === pin) {
-        pairingSessionRef.current = null;
+      if (mountedRef.current && pairingSessionRef.current?.pin === pin) {
+        startAddDevicePairing();
       }
     }, PAIRING_PIN_TTL_MS);
   }, [clearPairingSession]);

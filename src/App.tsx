@@ -177,6 +177,16 @@ export default function App() {
 
   const isConnected = connectionState === 'connected';
   const lanRoomId = dialPeerId || identity.deviceId;
+  const pairedDevicesRef = useRef<PairedDevice[]>(pairedDevices);
+  const onlinePeerIdsRef = useRef<string[]>(onlinePeerIds);
+
+  useEffect(() => {
+    pairedDevicesRef.current = pairedDevices;
+  }, [pairedDevices]);
+
+  useEffect(() => {
+    onlinePeerIdsRef.current = onlinePeerIds;
+  }, [onlinePeerIds]);
 
   const {
     status: discoveryStatus,
@@ -192,6 +202,16 @@ export default function App() {
     canonicalDeviceId: identity.deviceId,
     isConnected,
     onIncomingPairRequest: (req) => {
+      const canonicalId = req.deviceId || req.roomId;
+      const liveTransportId = req.transportId || req.roomId;
+      const isAlreadyPaired = pairedDevicesRef.current.some((d) => d.peerId === canonicalId);
+      if (isAlreadyPaired) {
+        notifyPairedPeerSighting(canonicalId, liveTransportId);
+        if (!onlinePeerIdsRef.current.includes(canonicalId)) {
+          connectToRoom(liveTransportId, canonicalId);
+        }
+        return;
+      }
       setIncomingRequest(req);
     },
   });
